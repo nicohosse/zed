@@ -3061,3 +3061,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "wgpu_effects_tests.rs"]
+mod effects_tests;
