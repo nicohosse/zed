@@ -1,10 +1,11 @@
+use crate::wgpu_effects::{EffectTargets, Effects, EffectsFrame};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, FrameStep, GpuSpecs, PaintedPath, PrimitiveBatch,
+    ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -75,6 +76,9 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 struct DepthTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// Whether the texture lives only in tile memory, which suits frames
+    /// drawn in one pass but can't carry depth from one pass to the next.
+    transient: bool,
 }
 
 #[repr(C)]
@@ -225,6 +229,7 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
+    effects: Effects,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -467,8 +472,12 @@ impl WgpuRenderer {
             );
         }
 
+        // Glass copies what the frame has drawn so far. Where the surface
+        // can't be copied from, frames with glass are drawn offscreen.
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | (surface_caps.usages & wgpu::TextureUsages::COPY_SRC);
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
@@ -1159,7 +1168,15 @@ impl WgpuRenderer {
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        if let Err(error) = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT) {
+        let target = FrameTarget {
+            texture: &frame.texture,
+            view: &frame_view,
+            copyable: self
+                .surface_config
+                .usage
+                .contains(wgpu::TextureUsages::COPY_SRC),
+        };
+        if let Err(error) = core.render_frame(scene, target, size, wgpu::Color::TRANSPARENT) {
             log::error!("{error:#}");
             return false;
         }
@@ -1190,6 +1207,11 @@ impl WgpuRendererCore {
             alpha_mode,
             dual_source_blending,
             uses_texture_instance_data,
+        );
+        let effects = Effects::new(
+            &device,
+            &context.adapter,
+            &Self::effect_targets(&bind_group_layouts, target_format, alpha_mode),
         );
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
@@ -1294,6 +1316,7 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
+            effects,
             #[cfg(all(
                 not(target_family = "wasm"),
                 any(test, feature = "bench-support", feature = "test-support")
@@ -1320,6 +1343,31 @@ impl WgpuRendererCore {
             self.dual_source_blending,
             self.uses_texture_instance_data,
         );
+        self.effects.rebuild(
+            &self.resources.device,
+            &Self::effect_targets(
+                &self.resources.bind_group_layouts,
+                surface_format,
+                alpha_mode,
+            ),
+        );
+    }
+
+    fn effect_targets(
+        layouts: &WgpuBindGroupLayouts,
+        target_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+    ) -> EffectTargets<'_> {
+        EffectTargets {
+            globals_layout: &layouts.globals,
+            target_format,
+            blend: if alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied {
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+            } else {
+                wgpu::BlendState::ALPHA_BLENDING
+            },
+            depth_format: DEPTH_FORMAT,
+        }
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -1329,7 +1377,7 @@ impl WgpuRendererCore {
     fn render_frame(
         &mut self,
         scene: &Scene,
-        target_view: &wgpu::TextureView,
+        target: FrameTarget<'_>,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
     ) -> Result<wgpu::SubmissionIndex> {
@@ -1359,7 +1407,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, size, clear_color)
+        self.record_frame(scene, target, size, clear_color)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -1369,7 +1417,7 @@ impl WgpuRendererCore {
     fn record_frame(
         &mut self,
         scene: &Scene,
-        frame_view: &wgpu::TextureView,
+        target: FrameTarget<'_>,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
     ) -> Result<wgpu::SubmissionIndex> {
@@ -1404,7 +1452,8 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
-        self.ensure_depth_texture(size);
+        // Glass splits a frame into passes, which share the depth buffer.
+        self.ensure_depth_texture(size, scene.has_glass());
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1415,142 +1464,112 @@ impl WgpuRendererCore {
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
 
+        let effects_frame = self.effects.prepare(
+            &self.resources.device,
+            &self.resources.queue,
+            scene,
+            size,
+            target.copyable,
+        )?;
         let mut encoder =
             self.resources()
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
+        let globals = &self.resources().globals_bind_group;
+        self.effects
+            .encode_meshes(&mut encoder, globals, &effects_frame);
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+        // A frame with glass reads back what it has drawn. When the target
+        // can't be read, the frame is drawn offscreen and copied over at the end.
+        let (draw_texture, draw_view) = if effects_frame.offscreen {
+            self.effects
+                .offscreen_target()
+                .context("offscreen frame missing")?
+        } else {
+            (target.texture, target.view)
+        };
 
-            self.draw_instances(
-                &instance_bindings.quads,
-                &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
-                &mut pass,
-            );
+        let steps = scene.frame_steps();
+        let keeps_depth = steps.len() > 1;
+        let mut cursors = BatchCursors::default();
+        for (step_index, step) in steps.iter().enumerate() {
+            match step {
+                FrameStep::Draw { batches, quads } => {
+                    let first = step_index == 0;
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("main_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: draw_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: if first {
+                                    wgpu::LoadOp::Clear(clear_color)
+                                } else {
+                                    wgpu::LoadOp::Load
+                                },
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: if first {
+                                    wgpu::LoadOp::Clear(0.0)
+                                } else {
+                                    wgpu::LoadOp::Load
+                                },
+                                store: if keeps_depth {
+                                    wgpu::StoreOp::Store
+                                } else {
+                                    wgpu::StoreOp::Discard
+                                },
+                            }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_bind_group(0, globals, &[]);
 
-            let viewport_width = size.width.0 as f32;
-            let viewport_height = size.height.0 as f32;
-            let mut quad_cursor: u32 = 0;
-            let mut path_tile_cursor = 0;
-            for batch in scene.batches() {
-                // Quad shaders assign each quad its own depth.
-                // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                    (0.0, 1.0)
-                } else {
-                    let depth = quad_depth(quad_cursor, depth_scale);
-                    (depth, depth)
-                };
-                pass.set_viewport(
-                    0.0,
-                    0.0,
-                    viewport_width,
-                    viewport_height,
-                    minimum_depth,
-                    maximum_depth,
-                );
-
-                match batch {
-                    PrimitiveBatch::Quads(range) => {
-                        quad_cursor += range.len() as u32;
-                        self.draw_instances(
-                            &instance_bindings.quads,
-                            &self.resources().pipelines.quads,
-                            instance_range(range),
-                            &mut pass,
-                        )
-                    }
-                    PrimitiveBatch::Shadows(range) => self.draw_instances(
-                        &instance_bindings.shadows,
-                        &self.resources().pipelines.shadows,
-                        instance_range(range),
+                    // Opaque quads are drawn first with depth writes, so what
+                    // they cover is skipped. Only this step's quads are, since
+                    // later ones lie above glass that must not see them.
+                    self.draw_instances(
+                        &instance_bindings.quads,
+                        &self.resources().pipelines.opaque_quads,
+                        instance_range(quads.clone()),
                         &mut pass,
-                    ),
-                    PrimitiveBatch::Paths(range) => {
-                        let tiles_start = path_tile_cursor;
-                        path_tile_cursor += scene.paths[range]
-                            .iter()
-                            .map(PaintedPath::tile_count)
-                            .sum::<usize>();
-                        self.draw_instances(
-                            &instance_bindings.path_tiles.tiles,
-                            &self.resources().pipelines.path_tiles,
-                            instance_range(tiles_start..path_tile_cursor),
-                            &mut pass,
-                        )
-                    }
-                    PrimitiveBatch::Underlines(range) => self.draw_instances(
-                        &instance_bindings.underlines,
-                        &self.resources().pipelines.underlines,
-                        instance_range(range),
-                        &mut pass,
-                    ),
-                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                        self.draw_sprites(
-                            &instance_bindings.monochrome_sprites,
-                            texture_id,
-                            &self.resources().pipelines.mono_sprites,
-                            instance_range(range),
+                    );
+                    for batch in batches {
+                        self.draw_batch(
+                            batch,
+                            scene,
+                            &instance_bindings,
+                            &effects_frame,
+                            size,
+                            depth_scale,
+                            &mut cursors,
                             &mut pass,
                         )?;
                     }
-                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                        let resources = self.resources();
-                        self.draw_sprites(
-                            &instance_bindings.subpixel_sprites,
-                            texture_id,
-                            resources
-                                .pipelines
-                                .subpixel_sprites
-                                .as_ref()
-                                .unwrap_or(&resources.pipelines.mono_sprites),
-                            instance_range(range),
-                            &mut pass,
-                        )?;
-                    }
-                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                        self.draw_sprites(
-                            &instance_bindings.polychrome_sprites,
-                            texture_id,
-                            &self.resources().pipelines.poly_sprites,
-                            instance_range(range),
-                            &mut pass,
-                        )?;
-                    }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
-                    // Native views are only composited by the Metal renderer.
-                    PrimitiveBatch::NativeViews(_) => {}
-                    // Meshes and glass are left out until this renderer draws them.
-                    PrimitiveBatch::Meshes(_) | PrimitiveBatch::Glass(_) => {}
+                }
+                FrameStep::Glass(glass_index) => {
+                    self.effects.encode_glass(
+                        &mut encoder,
+                        globals,
+                        &effects_frame,
+                        *glass_index,
+                        draw_texture,
+                        draw_view,
+                    )?;
                 }
             }
+        }
+        if effects_frame.offscreen {
+            self.effects
+                .encode_blit(&mut encoder, globals, target.view)?;
         }
 
         let submission = self
@@ -1560,16 +1579,135 @@ impl WgpuRendererCore {
         Ok(submission)
     }
 
-    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_batch(
+        &self,
+        batch: &PrimitiveBatch,
+        scene: &Scene,
+        instance_bindings: &InstanceBindings,
+        effects_frame: &EffectsFrame,
+        size: Size<DevicePixels>,
+        depth_scale: f32,
+        cursors: &mut BatchCursors,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<()> {
+        // Quad shaders assign each quad its own depth.
+        // In every other batch type, the depth is fixed to the position of the quad cursor.
+        let (minimum_depth, maximum_depth) = if matches!(batch, PrimitiveBatch::Quads(_)) {
+            (0.0, 1.0)
+        } else {
+            let depth = quad_depth(cursors.quads, depth_scale);
+            (depth, depth)
+        };
+        pass.set_viewport(
+            0.0,
+            0.0,
+            size.width.0 as f32,
+            size.height.0 as f32,
+            minimum_depth,
+            maximum_depth,
+        );
+
+        match batch {
+            PrimitiveBatch::Quads(range) => {
+                cursors.quads += range.len() as u32;
+                self.draw_instances(
+                    &instance_bindings.quads,
+                    &self.resources().pipelines.quads,
+                    instance_range(range.clone()),
+                    pass,
+                )
+            }
+            PrimitiveBatch::Shadows(range) => self.draw_instances(
+                &instance_bindings.shadows,
+                &self.resources().pipelines.shadows,
+                instance_range(range.clone()),
+                pass,
+            ),
+            PrimitiveBatch::Paths(range) => {
+                let tiles_start = cursors.path_tiles;
+                cursors.path_tiles += scene.paths[range.clone()]
+                    .iter()
+                    .map(PaintedPath::tile_count)
+                    .sum::<usize>();
+                self.draw_instances(
+                    &instance_bindings.path_tiles.tiles,
+                    &self.resources().pipelines.path_tiles,
+                    instance_range(tiles_start..cursors.path_tiles),
+                    pass,
+                )
+            }
+            PrimitiveBatch::Underlines(range) => self.draw_instances(
+                &instance_bindings.underlines,
+                &self.resources().pipelines.underlines,
+                instance_range(range.clone()),
+                pass,
+            ),
+            PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                self.draw_sprites(
+                    &instance_bindings.monochrome_sprites,
+                    *texture_id,
+                    &self.resources().pipelines.mono_sprites,
+                    instance_range(range.clone()),
+                    pass,
+                )?;
+            }
+            PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                let resources = self.resources();
+                self.draw_sprites(
+                    &instance_bindings.subpixel_sprites,
+                    *texture_id,
+                    resources
+                        .pipelines
+                        .subpixel_sprites
+                        .as_ref()
+                        .unwrap_or(&resources.pipelines.mono_sprites),
+                    instance_range(range.clone()),
+                    pass,
+                )?;
+            }
+            PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                self.draw_sprites(
+                    &instance_bindings.polychrome_sprites,
+                    *texture_id,
+                    &self.resources().pipelines.poly_sprites,
+                    instance_range(range.clone()),
+                    pass,
+                )?;
+            }
+            PrimitiveBatch::Meshes(range) => {
+                self.effects.draw_meshes(pass, effects_frame, range.clone());
+            }
+            // Surfaces are macOS-only for video playback and are not
+            // implemented by the WGPU renderer.
+            PrimitiveBatch::Surfaces(_surfaces) => {}
+            // Native views are only composited by the Metal renderer.
+            PrimitiveBatch::NativeViews(_) => {}
+            // Glass ends the pass, so `Scene::frame_steps` keeps it out of draws.
+            PrimitiveBatch::Glass(_) => {}
+        }
+        Ok(())
+    }
+
+    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>, kept_between_passes: bool) {
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
+        // A kept texture serves single-pass frames too, so once a frame
+        // needed one, it stays.
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.texture.width() == width
             && depth_texture.texture.height() == height
+            && !(kept_between_passes && depth_texture.transient)
         {
             return;
         }
-        let usage = if self.transient_attachments {
+        let transient = self.transient_attachments
+            && !kept_between_passes
+            && self
+                .depth_texture
+                .as_ref()
+                .is_none_or(|depth_texture| depth_texture.transient);
+        let usage = if transient {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -1592,7 +1730,11 @@ impl WgpuRendererCore {
                 view_formats: &[],
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.depth_texture = Some(DepthTexture { texture, view });
+        self.depth_texture = Some(DepthTexture {
+            texture,
+            view,
+            transient,
+        });
     }
 
     fn write_instances(
@@ -2370,14 +2512,17 @@ impl WgpuHeadlessRenderer {
     fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
         self.check_gpu_errors()?;
         self.ensure_render_target(size)?;
-        let view = self
+        let render_target = self
             .render_target
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?
-            .view
-            .clone();
+            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
+        let target = FrameTarget {
+            texture: &render_target.texture,
+            view: &render_target.view,
+            copyable: true,
+        };
         self.core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK)?;
+            .render_frame(scene, target, size, wgpu::Color::BLACK)?;
         Ok(())
     }
 
@@ -2514,6 +2659,22 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.core.atlas.clone()
     }
+}
+
+/// How far a frame's draws have come through the instance arrays whose
+/// position the batches don't name.
+#[derive(Default)]
+struct BatchCursors {
+    quads: u32,
+    path_tiles: usize,
+}
+
+/// The texture a frame is drawn into.
+struct FrameTarget<'a> {
+    texture: &'a wgpu::Texture,
+    view: &'a wgpu::TextureView,
+    /// Whether the texture can be copied from, which glass needs.
+    copyable: bool,
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
