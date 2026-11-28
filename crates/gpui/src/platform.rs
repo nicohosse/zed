@@ -1445,6 +1445,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
+    /// Whether the window's renderer draws glass and meshes. A renderer
+    /// whose GPU lacks what they need leaves them out of the frame.
+    fn supports_effects(&self) -> bool {
+        true
+    }
 
     // macOS specific methods
     fn get_title(&self) -> String {

@@ -33,6 +33,14 @@ pub trait Styled: Sized {
     gpui_macros::border_style_methods!();
     gpui_macros::box_shadow_style_methods!();
 
+    /// Puts liquid glass beneath the element's background: it lenses, blurs,
+    /// tints and lights whatever was painted before the element, in the
+    /// element's bounds and corner radii.
+    fn glass(mut self, glass: crate::GlassStyle) -> Self {
+        self.style().glass = Some(glass);
+        self
+    }
+
     /// Sets the display type of the element to `block`.
     /// [Docs](https://tailwindcss.com/docs/display)
     fn block(mut self) -> Self {

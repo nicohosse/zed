@@ -5692,6 +5692,96 @@ impl Window {
         });
     }
 
+    /// Paints glass into the scene for the next frame: up to
+    /// [`MAX_GLASS_SHAPES`](crate::MAX_GLASS_SHAPES) rounded rectangles that
+    /// lens, blur, tint and light everything painted before them, melting
+    /// into each other where they come within `style.merge` of each other.
+    ///
+    /// The glass also draws its own drop shadow. The element's opacity scales
+    /// how far the glass has materialized, since glass appears by gaining its
+    /// optics rather than by fading in. Shapes beyond the limit are left out.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_glass(
+        &mut self,
+        shapes: &[(Bounds<Pixels>, Corners<Pixels>)],
+        style: &crate::GlassStyle,
+    ) {
+        use crate::{GlassShape, MAX_GLASS_SHAPES, PaintGlass};
+
+        self.invalidator.debug_assert_paint();
+
+        let mut glass_shapes = [GlassShape::default(); MAX_GLASS_SHAPES];
+        let mut shape_count = 0;
+        let mut union: Option<Bounds<Pixels>> = None;
+        for (target, (bounds, corner_radii)) in glass_shapes.iter_mut().zip(shapes) {
+            if bounds.is_empty() {
+                continue;
+            }
+            *target = GlassShape {
+                bounds: self.snap_bounds(*bounds),
+                corner_radii: corner_radii
+                    .clamp_radii_for_quad_size(bounds.size)
+                    .scale(self.scale_factor()),
+            };
+            shape_count += 1;
+            union = Some(union.map_or(*bounds, |union| union.union(bounds)));
+        }
+        let Some(union) = union else {
+            return;
+        };
+
+        let mut style = *style;
+        style.materialize *= self.element_opacity();
+        if style.materialize <= 0. {
+            return;
+        }
+        let bounds = self.cover_bounds(union.dilate(style.overhang() + style.merge));
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintGlass {
+            order: 0,
+            bounds,
+            content_mask,
+            shapes: glass_shapes,
+            shape_count: shape_count as u32,
+            style,
+            scale_factor: self.scale_factor(),
+        });
+    }
+
+    /// Paints a lit, depth-tested triangle mesh into the scene for the next
+    /// frame, within `bounds` and with its corners rounded by `corner_radii`.
+    /// Vertex positions are logical pixels from the origin of `bounds`.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_mesh(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        mesh: Arc<crate::Mesh>,
+        lighting: crate::MeshLighting,
+    ) {
+        use crate::PaintMesh;
+
+        self.invalidator.debug_assert_paint();
+
+        if mesh.is_empty() {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        self.next_frame.scene.insert_primitive(PaintMesh {
+            order: 0,
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            corner_radii: corner_radii
+                .clamp_radii_for_quad_size(bounds.size)
+                .scale(scale_factor),
+            mesh,
+            lighting,
+            scale_factor,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {
@@ -7569,6 +7659,14 @@ impl Window {
                 .dispatch_tree
                 .on_action(action_type, Rc::new(listener));
         }
+    }
+
+    /// Whether this window's renderer draws glass and meshes. Where it
+    /// doesn't, as on Direct3D devices below feature level 11, they are left
+    /// out of the frame, and an application should draw solid panels in
+    /// their place, as it does when transparency is reduced.
+    pub fn supports_effects(&self) -> bool {
+        self.platform_window.supports_effects()
     }
 
     /// Read information about the GPU backing this window.
