@@ -347,8 +347,13 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     // Refraction pulls in the backdrop from further out along the normal,
     // and disperses each channel by a slightly different amount.
     // Moving glass drags its refraction along behind it, as a lens moved
-    // over a page does.
-    let displacement = (normal * glass.optics.w + glass.motion.xy) * bend * materialize;
+    // over a page does. Only the glass being moved does: the lag fades
+    // with distance from the touch that moves it, so other glass of the
+    // same group keeps its refraction still.
+    let from_touch = position - glass.glow.xy;
+    let moved_reach = max(glass.glow.z, 1.0) * 1.5;
+    let moved = exp(-dot(from_touch, from_touch) / (moved_reach * moved_reach));
+    let displacement = (normal * glass.optics.w + glass.motion.xy * moved) * bend * materialize;
     let dispersion = glass.surface.x;
     var body = vec3<f32>(
         blurred_backdrop(position + displacement * (1.0 + dispersion)).r,

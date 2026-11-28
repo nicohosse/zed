@@ -88,9 +88,11 @@ pub struct GlassStyle {
     /// appears by gaining its lensing, blur and light, not by fading in.
     pub materialize: f32,
     /// How far the refraction lags behind the glass, as when the glass
-    /// moves over content or content scrolls beneath it: the backdrop the
-    /// rim bends is drawn from this much further along, scaled by how much
-    /// the rim bends. Zero when nothing moves.
+    /// moves over content: the backdrop the rim bends is drawn from this
+    /// much further along, scaled by how much the rim bends. It applies
+    /// around the touch that moves the glass, through the reach of its
+    /// glow, so other glass of the same group keeps its refraction still.
+    /// Zero when nothing moves.
     pub parallax: Point<Pixels>,
     /// Text the glass must keep legible, if any: where the backdrop would
     /// leave that text below its contrast, the tint thickens just enough to

@@ -334,6 +334,58 @@ fn a_touch_lights_the_glass_softly_and_its_far_rim_most() -> anyhow::Result<()> 
 }
 
 #[test]
+fn moving_glass_lags_its_refraction_only_near_the_touch() -> anyhow::Result<()> {
+    let style = |parallax| GlassStyle {
+        refraction: px(10.),
+        bevel: px(12.),
+        parallax,
+        glow: Some(GlassGlow {
+            center: point(px(30.), px(48.)),
+            radius: px(16.),
+            color: Hsla::transparent_black(),
+        }),
+        ..plain_glass()
+    };
+    let draw = |parallax| -> anyhow::Result<image::RgbaImage> {
+        let mut scene = Scene::default();
+        for stripe in 0..40 {
+            let color = if stripe % 2 == 0 {
+                gpui::black()
+            } else {
+                gpui::white()
+            };
+            scene.insert_primitive(quad(rect(stripe as f32 * 4., 0., 4., 96.), color));
+        }
+        // Two pieces of one glass group: one under the touch, one far away.
+        let mut both = glass(rect(10., 28., 40., 40.), 12., style(parallax));
+        both.shapes[1] = GlassShape {
+            bounds: rect(110., 28., 40., 40.),
+            corner_radii: Corners::all(ScaledPixels(12.)),
+        };
+        both.shape_count = 2;
+        both.bounds = rect(0., 0., 160., 96.);
+        scene.insert_primitive(both);
+        render(&mut scene)
+    };
+
+    let still = draw(point(px(0.), px(0.)))?;
+    let moving = draw(point(px(8.), px(0.)))?;
+    let differs = |x: u32| (channel(&still, x, 48, 1) - channel(&moving, x, 48, 1)).abs();
+
+    // The rim under the touch bends a different part of the backdrop; the
+    // far piece's rim is untouched.
+    assert!(
+        differs(12) > 0.05 || differs(13) > 0.05,
+        "the touched rim did not lag"
+    );
+    assert!(
+        differs(112) < 0.01 && differs(113) < 0.01,
+        "the far rim lagged too"
+    );
+    Ok(())
+}
+
+#[test]
 fn glass_lights_its_rim_toward_the_light() -> anyhow::Result<()> {
     let mut scene = Scene::default();
     scene.insert_primitive(quad(rect(0., 0., 160., 96.), gpui::black()));
