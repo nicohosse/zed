@@ -56,6 +56,38 @@ mod shader_compilation {
                 &rust_binding_path,
             );
         }
+
+        // The effect shaders are translated from WGSL for shader model 5.
+        // Swap chain buffers can be copied from, so frames are never drawn
+        // offscreen and the blit shader isn't needed.
+        let effects_path = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("src/shaders_effects.hlsl");
+        println!("cargo:rerun-if-changed={}", effects_path.display());
+        let effect_entry_points = [
+            ("vs_full_screen", "vs_5_0"),
+            ("fs_capture", "ps_5_0"),
+            ("fs_downsample", "ps_5_0"),
+            ("fs_blur", "ps_5_0"),
+            ("vs_glass", "vs_5_0"),
+            ("fs_glass", "ps_5_0"),
+            ("vs_mesh", "vs_5_0"),
+            ("fs_mesh", "ps_5_0"),
+            ("vs_mesh_composite", "vs_5_0"),
+            ("fs_mesh_composite", "ps_5_0"),
+        ];
+        for (entry_point, target) in effect_entry_points {
+            let output_file = format!("{out_dir}/effect_{entry_point}.h");
+            let const_name = format!("EFFECT_{}_BYTES", entry_point.to_uppercase());
+            compile_shader_impl(
+                &fxc_path,
+                entry_point,
+                &output_file,
+                &const_name,
+                effects_path.to_str().unwrap(),
+                target,
+            );
+            generate_rust_binding(&const_name, &output_file, &rust_binding_path);
+        }
     }
 
     /// Locate `binary` in the newest installed Windows SDK.

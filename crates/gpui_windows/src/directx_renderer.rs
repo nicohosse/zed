@@ -20,6 +20,7 @@ use windows::{
     core::{HSTRING, Interface},
 };
 
+use crate::directx_effects::{DirectXEffects, EffectsFrame};
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
 use crate::*;
 use gpui::*;
@@ -42,6 +43,8 @@ pub(crate) struct DirectXRenderer {
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
+    /// Glass and meshes, which devices below feature level 11 can't draw.
+    effects: Option<DirectXEffects>,
     direct_composition: Option<DirectComposition>,
     font_info: &'static FontInfo,
 
@@ -170,6 +173,7 @@ impl DirectXRenderer {
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
+        let effects = create_effects(&devices.device);
 
         let direct_composition = if disable_direct_composition {
             None
@@ -189,6 +193,7 @@ impl DirectXRenderer {
             resources: Some(resources),
             globals,
             pipelines,
+            effects,
             direct_composition,
             font_info: Self::get_font_info(),
             width: 1,
@@ -319,6 +324,7 @@ impl DirectXRenderer {
             .context("Creating DirectXGlobalElements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectXRenderPipelines")?;
+        let effects = create_effects(&devices.device);
 
         let direct_composition = if disable_direct_composition {
             None
@@ -342,6 +348,7 @@ impl DirectXRenderer {
         self.resources = Some(resources);
         self.globals = globals;
         self.pipelines = pipelines;
+        self.effects = effects;
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         Ok(())
@@ -372,6 +379,9 @@ impl DirectXRenderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
+        // Meshes are rasterized into textures of their own first, since that
+        // binds other render targets.
+        let effects_frame = self.prepare_effects(scene)?;
         self.pre_draw(
             &match background_appearance {
                 WindowBackgroundAppearance::Opaque => [1.0f32; 4],
@@ -387,78 +397,167 @@ impl DirectXRenderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
-            let _annotation = annotation.as_ref().map(|annotation| {
-                Annotation::new(
-                    annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
-                )
-            });
-            self.draw_opaque_quads(scene.quads.len())?;
-        }
-
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
-            let _annotation = annotation
-                .as_ref()
-                .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+        for step in scene.frame_steps() {
+            let (batches, quads) = match step {
+                FrameStep::Draw { batches, quads } => (batches, quads),
+                FrameStep::Glass(index) => {
+                    let _annotation = annotation
+                        .as_ref()
+                        .map(|annotation| Annotation::new(annotation, HSTRING::from("glass")));
+                    self.draw_glass(effects_frame.as_ref(), index)?;
+                    // Glass draws with targets of its own, so the frame's
+                    // are bound again for what follows.
+                    self.bind_frame_targets()?;
+                    continue;
+                }
+            };
 
-            // Quad shaders assign each quad its own depth.
-            // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
-            } else {
-                let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+            // Only this step's quads are drawn ahead, since later ones lie
+            // above glass that must not see them.
+            if !quads.is_empty() {
+                let _annotation = annotation.as_ref().map(|annotation| {
+                    Annotation::new(
+                        annotation,
+                        HSTRING::from(format!("opaque quads ({})", quads.len())),
+                    )
+                });
+                self.draw_opaque_quads(quads)?;
             }
 
-            match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+            for batch in batches {
+                let _annotation = annotation
+                    .as_ref()
+                    .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+
+                // Quad shaders assign each quad its own depth.
+                // In every other batch type, the depth is fixed to the position of the quad cursor.
+                if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                    self.set_viewport_depth_range(0.0, 1.0)?;
+                } else {
+                    let depth = quad_depth(quad_cursor, depth_scale);
+                    self.set_viewport_depth_range(depth, depth)?;
                 }
-                PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
+
+                match batch {
+                    PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                    PrimitiveBatch::Quads(range) => {
+                        quad_cursor += range.len() as u32;
+                        self.draw_quads(range.start, range.len())
+                    }
+                    PrimitiveBatch::Paths(range) => {
+                        let tiles_start = path_tile_cursor;
+                        path_tile_cursor += scene.paths[range]
+                            .iter()
+                            .map(PaintedPath::tile_count)
+                            .sum::<usize>();
+                        self.draw_paths(tiles_start..path_tile_cursor)
+                    }
+                    PrimitiveBatch::Underlines(range) => {
+                        self.draw_underlines(range.start, range.len())
+                    }
+                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                        self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                        self.draw_subpixel_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                    PrimitiveBatch::Meshes(range) => self.draw_meshes(scene, range),
+                    // Native views are only composited on macOS.
+                    PrimitiveBatch::NativeViews(_) => Ok(()),
+                    // Glass ends the step, so `Scene::frame_steps` keeps it out of draws.
+                    PrimitiveBatch::Glass(_) => Ok(()),
                 }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
-                // Meshes and glass are left out until this renderer draws them.
-                PrimitiveBatch::Meshes(_) | PrimitiveBatch::Glass(_) => Ok(()),
+                .with_context(|| {
+                    format!(
+                        "scene too large:\
+                        {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
+                        scene.paths.len(),
+                        scene.shadows.len(),
+                        scene.quads.len(),
+                        scene.underlines.len(),
+                        scene.monochrome_sprites.len(),
+                        scene.subpixel_sprites.len(),
+                        scene.polychrome_sprites.len(),
+                        scene.surfaces.len(),
+                    )
+                })?;
             }
-            .with_context(|| {
-                format!(
-                    "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                    scene.surfaces.len(),
-                )
-            })?;
         }
         self.discard_depth_buffer();
+        Ok(())
+    }
+
+    /// Plans the frame's glass and meshes, and rasterizes the meshes, when
+    /// the device can draw them.
+    fn prepare_effects(&mut self, scene: &Scene) -> Result<Option<EffectsFrame>> {
+        if scene.meshes.is_empty() && !scene.has_glass() {
+            return Ok(None);
+        }
+        let Some(effects) = self.effects.as_mut() else {
+            return Ok(None);
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let size = size(
+            DevicePixels(self.width as i32),
+            DevicePixels(self.height as i32),
+        );
+        let frame = effects.prepare(&devices.device, &devices.device_context, scene, size)?;
+        effects.encode_meshes(&devices.device_context, scene, &frame)?;
+        Ok(Some(frame))
+    }
+
+    fn draw_glass(&self, frame: Option<&EffectsFrame>, index: usize) -> Result<()> {
+        let (Some(effects), Some(frame)) = (&self.effects, frame) else {
+            return Ok(());
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        effects.encode_glass(
+            &devices.device_context,
+            frame,
+            index,
+            resources
+                .render_target
+                .as_ref()
+                .context("render target missing")?,
+            resources
+                .render_target_view
+                .as_ref()
+                .context("render target view missing")?,
+            size(
+                DevicePixels(self.width as i32),
+                DevicePixels(self.height as i32),
+            ),
+        )
+    }
+
+    fn draw_meshes(&self, scene: &Scene, range: Range<usize>) -> Result<()> {
+        let Some(effects) = &self.effects else {
+            return Ok(());
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        effects.draw_meshes(&devices.device_context, scene, range)
+    }
+
+    /// Binds the frame's render target, depth buffer and viewport.
+    fn bind_frame_targets(&self) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        unsafe {
+            devices.device_context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+            devices
+                .device_context
+                .RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+        }
         Ok(())
     }
 
@@ -557,7 +656,7 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(&self, quads: Range<usize>) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -566,7 +665,7 @@ impl DirectXRenderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            quads.start as u32..quads.end as u32,
         )
     }
 
@@ -849,6 +948,12 @@ impl DirectXRenderer {
             return Ok(());
         }
         Ok(())
+    }
+
+    /// Whether glass and meshes are drawn: the device reaches feature level
+    /// 11, which their shaders need.
+    pub(crate) fn supports_effects(&self) -> bool {
+        self.effects.is_some()
     }
 
     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
@@ -1301,22 +1406,23 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad, last first. The vertex shader drops all but opaque
-    /// rectangles.
+    /// Draws the quads in `quads`, last first. The vertex shader drops all
+    /// but opaque rectangles.
     fn draw(
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quad_count: u32,
+        quads: Range<u32>,
     ) -> Result<()> {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return Ok(());
         }
-        quad_pipeline.ensure_range(0, quad_count)?;
+        let quad_count = quads.end - quads.start;
+        quad_pipeline.ensure_range(quads.start, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(device_context, batch_params_buffer, quads.end - 1)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -1341,6 +1447,14 @@ impl Drop for DirectXRenderer {
 }
 
 #[inline]
+/// The renderer for glass and meshes, or `None`, after logging why, on a
+/// device that can't draw them.
+fn create_effects(device: &ID3D11Device) -> Option<DirectXEffects> {
+    DirectXEffects::new(device)
+        .context("glass and meshes are unavailable")
+        .log_err()
+}
+
 fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
     Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
 }
@@ -1755,6 +1869,51 @@ pub(crate) mod shader_resources {
         Fragment,
     }
 
+    /// The entry points of `shaders_effects.hlsl`, which is translated from
+    /// `gpui_wgpu`'s effect shaders and compiled for shader model 5.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub(crate) enum EffectShader {
+        FullScreenVertex,
+        CaptureFragment,
+        DownsampleFragment,
+        BlurFragment,
+        GlassVertex,
+        GlassFragment,
+        MeshVertex,
+        MeshFragment,
+        MeshCompositeVertex,
+        MeshCompositeFragment,
+    }
+
+    impl EffectShader {
+        #[cfg(debug_assertions)]
+        fn entry_point(self) -> &'static str {
+            match self {
+                EffectShader::FullScreenVertex => "vs_full_screen",
+                EffectShader::CaptureFragment => "fs_capture",
+                EffectShader::DownsampleFragment => "fs_downsample",
+                EffectShader::BlurFragment => "fs_blur",
+                EffectShader::GlassVertex => "vs_glass",
+                EffectShader::GlassFragment => "fs_glass",
+                EffectShader::MeshVertex => "vs_mesh",
+                EffectShader::MeshFragment => "fs_mesh",
+                EffectShader::MeshCompositeVertex => "vs_mesh_composite",
+                EffectShader::MeshCompositeFragment => "fs_mesh_composite",
+            }
+        }
+
+        #[cfg(debug_assertions)]
+        fn target(self) -> ShaderTarget {
+            match self {
+                EffectShader::FullScreenVertex
+                | EffectShader::GlassVertex
+                | EffectShader::MeshVertex
+                | EffectShader::MeshCompositeVertex => ShaderTarget::Vertex,
+                _ => ShaderTarget::Fragment,
+            }
+        }
+    }
+
     pub(crate) struct RawShaderBytes<'t> {
         inner: &'t [u8],
 
@@ -1771,6 +1930,33 @@ pub(crate) mod shader_resources {
             #[cfg(debug_assertions)]
             {
                 let blob = build_shader_blob(module, target)?;
+                let inner = unsafe {
+                    std::slice::from_raw_parts(
+                        blob.GetBufferPointer() as *const u8,
+                        blob.GetBufferSize(),
+                    )
+                };
+                Ok(Self { inner, _blob: blob })
+            }
+        }
+
+        pub(crate) fn effect(shader: EffectShader) -> Result<Self> {
+            #[cfg(not(debug_assertions))]
+            {
+                Ok(Self {
+                    inner: effect_bytes(shader),
+                })
+            }
+            #[cfg(debug_assertions)]
+            {
+                let blob = compile_shader_blob(
+                    "src/shaders_effects.hlsl",
+                    shader.entry_point(),
+                    match shader.target() {
+                        ShaderTarget::Vertex => "vs_5_0",
+                        ShaderTarget::Fragment => "ps_5_0",
+                    },
+                )?;
                 let inner = unsafe {
                     std::slice::from_raw_parts(
                         blob.GetBufferPointer() as *const u8,
@@ -1825,30 +2011,54 @@ pub(crate) mod shader_resources {
         }
     }
 
+    #[cfg(not(debug_assertions))]
+    fn effect_bytes(shader: EffectShader) -> &'static [u8] {
+        match shader {
+            EffectShader::FullScreenVertex => EFFECT_VS_FULL_SCREEN_BYTES,
+            EffectShader::CaptureFragment => EFFECT_FS_CAPTURE_BYTES,
+            EffectShader::DownsampleFragment => EFFECT_FS_DOWNSAMPLE_BYTES,
+            EffectShader::BlurFragment => EFFECT_FS_BLUR_BYTES,
+            EffectShader::GlassVertex => EFFECT_VS_GLASS_BYTES,
+            EffectShader::GlassFragment => EFFECT_FS_GLASS_BYTES,
+            EffectShader::MeshVertex => EFFECT_VS_MESH_BYTES,
+            EffectShader::MeshFragment => EFFECT_FS_MESH_BYTES,
+            EffectShader::MeshCompositeVertex => EFFECT_VS_MESH_COMPOSITE_BYTES,
+            EffectShader::MeshCompositeFragment => EFFECT_FS_MESH_COMPOSITE_BYTES,
+        }
+    }
+
     #[cfg(debug_assertions)]
     pub(super) fn build_shader_blob(entry: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
+        let entry = format!(
+            "{}_{}",
+            entry.as_str(),
+            match target {
+                ShaderTarget::Vertex => "vertex",
+                ShaderTarget::Fragment => "fragment",
+            }
+        );
+        let target = match target {
+            ShaderTarget::Vertex => "vs_4_1",
+            ShaderTarget::Fragment => "ps_4_1",
+        };
+        compile_shader_blob("src/shaders.hlsl", &entry, target)
+    }
+
+    /// Compiles one entry point of a shader file in this crate.
+    #[cfg(debug_assertions)]
+    fn compile_shader_blob(path: &str, entry: &str, target: &str) -> Result<ID3DBlob> {
         unsafe {
             use windows::Win32::Graphics::{
                 Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
             };
 
-            let entry = format!(
-                "{}_{}\0",
-                entry.as_str(),
-                match target {
-                    ShaderTarget::Vertex => "vertex",
-                    ShaderTarget::Fragment => "fragment",
-                }
-            );
-            let target = match target {
-                ShaderTarget::Vertex => "vs_4_1\0",
-                ShaderTarget::Fragment => "ps_4_1\0",
-            };
+            let entry = format!("{entry}\0");
+            let target = format!("{target}\0");
 
             let mut compile_blob = None;
             let mut error_blob = None;
             let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("src/shaders.hlsl")
+                .join(path)
                 .canonicalize()?;
 
             let entry_point = PCSTR::from_raw(entry.as_ptr());
