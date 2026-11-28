@@ -1,9 +1,10 @@
 use crate::metal_atlas::MetalAtlas;
+use crate::metal_effects::{MeshGeometry, MetalEffects};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, FrameStep, PaintMesh, PaintSurface,
+    PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -23,7 +24,7 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource,
     MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage, MTLViewport,
 };
@@ -136,6 +137,7 @@ pub struct MetalRenderer {
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    effects: MetalEffects,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -359,6 +361,8 @@ impl MetalRenderer {
             false,
         )?;
 
+        let effects = MetalEffects::new(&device, is_apple_gpu)?;
+
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
@@ -403,6 +407,7 @@ impl MetalRenderer {
             depth_write_state,
             depth_test_state,
             depth_texture: None,
+            effects,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -470,6 +475,12 @@ impl MetalRenderer {
         if shows_native_views != self.shows_native_views {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
+        }
+        // Glass copies what the frame has drawn, which a framebuffer-only
+        // drawable doesn't allow. Drawables handed out after this change can
+        // be copied; until then, the frame is drawn offscreen and copied over.
+        if scene.has_glass() && layer.framebufferOnly() {
+            layer.setFramebufferOnly(false);
         }
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
@@ -704,118 +715,173 @@ impl MetalRenderer {
             .commandBuffer()
             .context("creating command buffer")?;
         let alpha = if self.opaque { 1. } else { 0. };
-        let depth_texture = self.depth_texture_matching(texture)?;
 
-        let command_encoder = new_command_encoder_for_texture(
-            &command_buffer,
-            texture,
-            &depth_texture,
+        let effects_frame = self.effects.prepare(
+            &self.device,
+            scene,
             viewport_size,
-            MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha,
-            },
+            !texture.isFramebufferOnly(),
         )?;
+        self.effects
+            .encode_meshes(&command_buffer, &scene.meshes, &instance_bindings.meshes)?;
+        // A frame with glass reads back what it has drawn. When the target
+        // can't be read, the frame is drawn offscreen and copied over at the end.
+        let offscreen = if effects_frame.offscreen {
+            Some(
+                self.effects
+                    .offscreen_target()
+                    .context("offscreen frame missing")?
+                    .retain(),
+            )
+        } else {
+            None
+        };
+        let draw_target = offscreen.as_deref().unwrap_or(texture);
+
+        let steps = scene.frame_steps();
+        // Glass splits a frame into passes, which share the depth buffer.
+        let keeps_depth = steps.len() > 1;
+        let depth_texture = self.depth_texture_matching(draw_target, keeps_depth)?;
         let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
-        }
-
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
-
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
-            // Quad shaders assign each quad its own depth.
-            // In every other batch type, the depth is fixed to the position of the quad cursor.
-            let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                (0.0, 1.0)
-            } else {
-                let depth = quad_depth(quad_cursor, depth_scale) as f64;
-                (depth, depth)
+        for (step_index, step) in steps.into_iter().enumerate() {
+            let (batches, quads) = match step {
+                FrameStep::Draw { batches, quads } => (batches, quads),
+                FrameStep::Glass(index) => {
+                    self.effects.encode_glass(
+                        &command_buffer,
+                        &effects_frame,
+                        index,
+                        draw_target,
+                    )?;
+                    continue;
+                }
             };
-            command_encoder.setViewport(MTLViewport {
-                originX: 0.0,
-                originY: 0.0,
-                width: i32::from(viewport_size.width) as f64,
-                height: i32::from(viewport_size.height) as f64,
-                znear,
-                zfar,
-            });
-
-            match batch {
-                PrimitiveBatch::Shadows(range) => {
-                    self.draw_shadows(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_path_tiles(
-                        tiles_start..path_tile_cursor,
-                        instance_bindings,
-                        &command_encoder,
-                    )
-                }
-                PrimitiveBatch::Underlines(range) => {
-                    self.draw_underlines(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => self
-                    .draw_monochrome_sprites(
-                        texture_id,
-                        range,
-                        instance_bindings,
-                        &command_encoder,
-                    ),
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => self
-                    .draw_polychrome_sprites(
-                        texture_id,
-                        range,
-                        instance_bindings,
-                        &command_encoder,
-                    ),
-                PrimitiveBatch::Surfaces(range) => {
-                    if let Err(error) = self.draw_surfaces(
-                        &scene.surfaces[range.clone()],
-                        range.start,
-                        instance_bindings,
-                        &command_encoder,
-                        surface_textures,
-                    ) {
-                        command_encoder.endEncoding();
-                        return Err(error);
-                    }
-                }
-                PrimitiveBatch::NativeViews(range) => {
-                    self.draw_native_views(range, instance_bindings, &command_encoder)
-                }
-                // Meshes and glass are left out until this renderer draws them.
-                PrimitiveBatch::Meshes(_) | PrimitiveBatch::Glass(_) => {}
-                PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+            let command_encoder = new_command_encoder_for_texture(
+                &command_buffer,
+                draw_target,
+                &depth_texture,
+                viewport_size,
+                PassLoad {
+                    first: step_index == 0,
+                    keeps_depth,
+                    clear_color: MTLClearColor {
+                        red: 0.,
+                        green: 0.,
+                        blue: 0.,
+                        alpha,
+                    },
+                },
+            )?;
+            // SAFETY: Metal copies both values, which match every vertex shader's
+            // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+            unsafe {
+                command_encoder.setVertexBytes_length_atIndex(
+                    ptr::NonNull::from(&viewport_size).cast(),
+                    mem::size_of_val(&viewport_size),
+                    GlobalInputIndex::ViewportSize as usize,
+                );
+                command_encoder.setVertexBytes_length_atIndex(
+                    ptr::NonNull::from(&depth_scale).cast(),
+                    mem::size_of_val(&depth_scale),
+                    GlobalInputIndex::DepthScale as usize,
+                );
             }
-        }
 
-        command_encoder.endEncoding();
+            // Only this step's quads are drawn ahead, since later ones lie
+            // above glass that must not see them.
+            self.draw_opaque_quads(quads, instance_bindings, &command_encoder);
+            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+
+            for batch in batches {
+                // Quad shaders assign each quad its own depth.
+                // In every other batch type, the depth is fixed to the position of the quad cursor.
+                let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                    (0.0, 1.0)
+                } else {
+                    let depth = quad_depth(quad_cursor, depth_scale) as f64;
+                    (depth, depth)
+                };
+                command_encoder.setViewport(MTLViewport {
+                    originX: 0.0,
+                    originY: 0.0,
+                    width: i32::from(viewport_size.width) as f64,
+                    height: i32::from(viewport_size.height) as f64,
+                    znear,
+                    zfar,
+                });
+
+                match batch {
+                    PrimitiveBatch::Shadows(range) => {
+                        self.draw_shadows(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::Quads(range) => {
+                        quad_cursor += range.len() as u32;
+                        self.draw_quads(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::Paths(range) => {
+                        let tiles_start = path_tile_cursor;
+                        path_tile_cursor += scene.paths[range]
+                            .iter()
+                            .map(PaintedPath::tile_count)
+                            .sum::<usize>();
+                        self.draw_path_tiles(
+                            tiles_start..path_tile_cursor,
+                            instance_bindings,
+                            &command_encoder,
+                        )
+                    }
+                    PrimitiveBatch::Underlines(range) => {
+                        self.draw_underlines(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::MonochromeSprites { texture_id, range } => self
+                        .draw_monochrome_sprites(
+                            texture_id,
+                            range,
+                            instance_bindings,
+                            &command_encoder,
+                        ),
+                    PrimitiveBatch::PolychromeSprites { texture_id, range } => self
+                        .draw_polychrome_sprites(
+                            texture_id,
+                            range,
+                            instance_bindings,
+                            &command_encoder,
+                        ),
+                    PrimitiveBatch::Surfaces(range) => {
+                        if let Err(error) = self.draw_surfaces(
+                            &scene.surfaces[range.clone()],
+                            range.start,
+                            instance_bindings,
+                            &command_encoder,
+                            surface_textures,
+                        ) {
+                            command_encoder.endEncoding();
+                            return Err(error);
+                        }
+                    }
+                    PrimitiveBatch::NativeViews(range) => {
+                        self.draw_native_views(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::Meshes(range) => self.effects.draw_meshes(
+                        &command_encoder,
+                        &scene.meshes,
+                        range,
+                        viewport_size,
+                        &self.depth_test_state,
+                    ),
+                    // Glass ends the pass, so `Scene::frame_steps` keeps it out of draws.
+                    PrimitiveBatch::Glass(_) => {}
+                    PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+                }
+            }
+
+            command_encoder.endEncoding();
+        }
+        if offscreen.is_some() {
+            self.effects.encode_blit(&command_buffer, texture)?;
+        }
 
         Ok(command_buffer)
     }
@@ -823,13 +889,21 @@ impl MetalRenderer {
     fn depth_texture_matching(
         &mut self,
         target: &ProtocolObject<dyn MTLTexture>,
+        kept_between_passes: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        // A kept texture serves single-pass frames too, so once a frame
+        // needed one, it stays.
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.width() == target.width()
             && depth_texture.height() == target.height()
+            && !(kept_between_passes && depth_texture.storageMode() == MTLStorageMode::Memoryless)
         {
             return Ok(depth_texture.clone());
         }
+        let was_kept = self
+            .depth_texture
+            .as_ref()
+            .is_some_and(|depth_texture| depth_texture.storageMode() != MTLStorageMode::Memoryless);
         let descriptor = MTLTextureDescriptor::new();
         // SAFETY: The size is the size of an existing render target, which the device supports.
         unsafe {
@@ -838,9 +912,10 @@ impl MetalRenderer {
         }
         descriptor.setPixelFormat(MTLPixelFormat::Depth32Float);
         descriptor.setUsage(MTLTextureUsage::RenderTarget);
-        // The depth buffer never leaves its render pass, so Apple GPUs can keep
-        // it in tile memory without allocating any backing store.
-        descriptor.setStorageMode(if self.is_apple_gpu {
+        // A depth buffer that never leaves its render pass can stay in tile
+        // memory on Apple GPUs, without any backing store. Frames with glass
+        // span several passes, so theirs must be stored.
+        descriptor.setStorageMode(if self.is_apple_gpu && !kept_between_passes && !was_kept {
             MTLStorageMode::Memoryless
         } else {
             MTLStorageMode::Private
@@ -853,16 +928,19 @@ impl MetalRenderer {
         Ok(depth_texture)
     }
 
+    /// Draws the opaque rectangles among `quads`, last first, writing depth.
     fn draw_opaque_quads(
         &self,
-        quad_count: usize,
+        quads: Range<usize>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return;
         }
-        let quad_count_value = quad_count as u32;
+        // The shader counts instances back from the end of the range.
+        let quad_count_value = quads.end as u32;
+        let quad_count = quads.len();
 
         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
@@ -1275,12 +1353,22 @@ impl MetalRenderer {
     }
 }
 
+/// How a render pass of the frame starts and ends.
+struct PassLoad {
+    /// Whether this is the frame's first pass, which clears the target and
+    /// the depth buffer. Later passes continue from what the earlier ones drew.
+    first: bool,
+    /// Whether the depth buffer outlives the pass, for the frame's later passes.
+    keeps_depth: bool,
+    clear_color: MTLClearColor,
+}
+
 fn new_command_encoder_for_texture(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
-    clear_color: MTLClearColor,
+    load: PassLoad,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1291,15 +1379,26 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    if load.first {
+        color_attachment.setLoadAction(MTLLoadAction::Clear);
+        color_attachment.setClearColor(load.clear_color);
+    } else {
+        color_attachment.setLoadAction(MTLLoadAction::Load);
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
-    depth_attachment.setLoadAction(MTLLoadAction::Clear);
-    depth_attachment.setClearDepth(0.0);
-    // The depth buffer is only needed within this pass.
-    depth_attachment.setStoreAction(MTLStoreAction::DontCare);
+    if load.first {
+        depth_attachment.setLoadAction(MTLLoadAction::Clear);
+        depth_attachment.setClearDepth(0.0);
+    } else {
+        depth_attachment.setLoadAction(MTLLoadAction::Load);
+    }
+    depth_attachment.setStoreAction(if load.keeps_depth {
+        MTLStoreAction::Store
+    } else {
+        MTLStoreAction::DontCare
+    });
 
     let command_encoder = command_buffer
         .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
@@ -1413,6 +1512,8 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
     native_views: InstanceBinding,
+    /// Each mesh's vertices and indices, in `scene.meshes` order.
+    meshes: Vec<MeshGeometry>,
 }
 
 fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
@@ -1441,6 +1542,32 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
                 content_mask: native_view.content_mask,
             }
         }))?,
+        meshes: scene
+            .meshes
+            .iter()
+            .map(|mesh| write_mesh(writer, mesh))
+            .collect::<Result<_>>()?,
+    })
+}
+
+/// Writes a mesh's vertices, then its whole triangles' indices, into one
+/// allocation, so that both lie in the same buffer.
+fn write_mesh(writer: &mut InstanceBufferWriter, mesh: &PaintMesh) -> Result<MeshGeometry> {
+    let vertex_bytes = mesh.mesh.vertex_bytes();
+    let index_bytes = mesh.mesh.index_bytes();
+    // Vertices are 48 bytes each, so the indices that follow stay 4-byte aligned.
+    let (binding, destination) = writer.allocate::<u8>(vertex_bytes.len() + index_bytes.len())?;
+    let (vertex_destination, index_destination) = destination.split_at_mut(vertex_bytes.len());
+    for (slot, byte) in vertex_destination.iter_mut().zip(vertex_bytes) {
+        slot.write(*byte);
+    }
+    for (slot, byte) in index_destination.iter_mut().zip(index_bytes) {
+        slot.write(*byte);
+    }
+    Ok(MeshGeometry {
+        vertex_offset: binding.offset,
+        index_offset: binding.offset + vertex_bytes.len(),
+        buffer: binding.buffer,
     })
 }
 

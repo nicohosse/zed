@@ -22,7 +22,11 @@ mod apple_build {
         #[cfg(feature = "runtime_shaders")]
         emit_stitched_shaders(&header_path);
         #[cfg(not(feature = "runtime_shaders"))]
-        compile_metal_shaders(&header_path);
+        {
+            compile_metal_shaders("shaders", Some(&header_path));
+            // The effect shaders are translated from WGSL and stand alone.
+            compile_metal_shaders("shaders_effects", None);
+        }
     }
 
     fn generate_shader_bindings() -> PathBuf {
@@ -124,8 +128,10 @@ mod apple_build {
         println!("cargo:rerun-if-changed={shader_source_path}");
     }
 
+    /// Compiles `src/{name}.metal`, with `header_path` included first if
+    /// given, into `{name}.metallib` in `OUT_DIR`.
     #[cfg(not(feature = "runtime_shaders"))]
-    fn compile_metal_shaders(header_path: &Path) {
+    fn compile_metal_shaders(name: &str, header_path: Option<&Path>) {
         use std::process::{self, Command};
 
         println!("cargo:rerun-if-env-changed=SDKROOT");
@@ -156,18 +162,18 @@ mod apple_build {
             OsString::from(sdk)
         };
 
-        let shader_path = "./src/shaders.metal";
+        let shader_path = format!("./src/{name}.metal");
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-        let air_output_path = out_dir.join("shaders.air");
-        let metallib_output_path = out_dir.join("shaders.metallib");
+        let air_output_path = out_dir.join(format!("{name}.air"));
+        let metallib_output_path = out_dir.join(format!("{name}.metallib"));
         println!("cargo:rerun-if-changed={}", shader_path);
 
         // The metal compiler records the resolved absolute path of its input
         // unconditionally. Compile a copy staged in OUT_DIR so the recorded
         // location is the build's canonical output directory, never the
         // checkout (corgi rejects artifacts that embed the build path).
-        let staged_shader_path = out_dir.join("shaders.metal");
-        std::fs::copy(shader_path, &staged_shader_path).unwrap();
+        let staged_shader_path = out_dir.join(format!("{name}.metal"));
+        std::fs::copy(&shader_path, &staged_shader_path).unwrap();
 
         // When targeting macOS 12+, both `metal` and `metallib` also record
         // their working directory in the metallib. Run them from OUT_DIR so
@@ -184,7 +190,12 @@ mod apple_build {
                 "-c",
             ])
             .arg(&staged_shader_path)
-            .args(["-include", header_path.to_str().unwrap(), "-o"])
+            .args(
+                header_path
+                    .into_iter()
+                    .flat_map(|header_path| ["-include", header_path.to_str().unwrap()]),
+            )
+            .arg("-o")
             .arg(&air_output_path)
             .output()
             .unwrap();
