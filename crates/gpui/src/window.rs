@@ -5718,8 +5718,12 @@ impl Window {
             if bounds.is_empty() {
                 continue;
             }
+            // Glass shapes are drawn from a signed distance field that
+            // anti-aliases its own edge, so they keep their sub-pixel
+            // position: snapped to device pixels, glass that moves or
+            // stretches steps a whole pixel at a time.
             *target = GlassShape {
-                bounds: self.snap_bounds(*bounds),
+                bounds: bounds.scale(self.scale_factor()),
                 corner_radii: corner_radii
                     .clamp_radii_for_quad_size(bounds.size)
                     .scale(self.scale_factor()),
