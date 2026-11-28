@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    NativeViewId, PaintGlass, PaintMesh, Path, PathTiles, Pixels, Point, Radians, ScaledPixels,
+    Size, TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -43,9 +43,10 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
-    has_native_view: bool,
+    /// Whether a native view or glass was painted in the layer, which then
+    /// can't be drawn as one: what was painted after either has to cover it,
+    /// and glass must see everything painted before it.
+    has_barrier: bool,
 }
 
 #[derive(Default)]
@@ -64,6 +65,8 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    pub meshes: Vec<PaintMesh>,
+    pub glass: Vec<PaintGlass>,
     animations: Vec<SpriteAnimation>,
 }
 
@@ -83,6 +86,8 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.meshes.clear();
+        self.glass.clear();
         self.animations.clear();
     }
 
@@ -138,8 +143,8 @@ impl Scene {
             primitives: SmallVec::new(),
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
-            max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
+            max_shared_kind: PrimitiveKind::Glass,
+            has_barrier: false,
         });
         self.paint_operations.push(PaintOperation::StartLayer);
     }
@@ -158,8 +163,8 @@ impl Scene {
         if layer.primitives.is_empty() {
             return;
         }
-        if layer.has_native_view {
-            self.insert_layer_around_native_views(layer);
+        if layer.has_barrier {
+            self.insert_layer_around_barriers(layer);
             return;
         }
         let order =
@@ -173,20 +178,21 @@ impl Scene {
         }
     }
 
-    /// Inserts a layer that a native view was painted in.
+    /// Inserts a layer that a native view or glass was painted in.
     ///
     /// A layer's primitives share one place in the drawing order, where they
     /// are drawn by kind and not in the order they were painted. A native
-    /// view erases what is drawn before it, so the layer is inserted in parts:
-    /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer) {
+    /// view erases what is drawn before it, and glass reads it, so the layer
+    /// is inserted in parts: what was painted before each view or glass, the
+    /// view or glass, and what was painted after.
+    fn insert_layer_around_barriers(&mut self, layer: Layer) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
             let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
                 continue;
             };
             let primitive = primitive.clone();
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if primitive.kind().is_barrier() {
                 self.insert_layer_part(std::mem::take(&mut part));
                 self.insert_layer_part(vec![primitive]);
             } else {
@@ -200,12 +206,12 @@ impl Scene {
         let Some(first) = primitives.first() else {
             return;
         };
-        let mut bounds = first.clipped_bounds();
+        let mut bounds = first.order_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
-        let mut max_shared_kind = PrimitiveKind::NativeView;
+        let mut max_shared_kind = PrimitiveKind::Glass;
         for primitive in &primitives {
             let kind = primitive.kind();
-            bounds = bounds.join(&primitive.clipped_bounds());
+            bounds = bounds.join(&primitive.order_bounds());
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
@@ -229,13 +235,14 @@ impl Scene {
         }
 
         let kind = primitive.kind();
+        let order_bounds = primitive.order_bounds();
         if let Some(&layer) = self.layer_stack.last()
             && let Some(layer) = self.layers.get_mut(layer)
         {
-            layer.bounds = layer.bounds.join(&clipped_bounds);
+            layer.bounds = layer.bounds.join(&order_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.has_barrier |= kind.is_barrier();
             let index = self.paint_operations.len();
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
@@ -244,7 +251,7 @@ impl Scene {
         } else {
             let order = self
                 .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+                .insert(order_bounds, kind, kind.max_shared_kind());
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
@@ -280,6 +287,11 @@ impl Scene {
                 order,
                 ..native_view
             }),
+            Primitive::Mesh(mut mesh) => {
+                mesh.order = order;
+                self.meshes.push(mesh);
+            }
+            Primitive::Glass(glass) => self.glass.push(PaintGlass { order, ..glass }),
         }
     }
 
@@ -323,6 +335,8 @@ impl Scene {
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
+        self.meshes.sort_by_key(|mesh| mesh.order);
+        self.glass.sort_by_key(|glass| glass.order);
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
@@ -389,8 +403,72 @@ impl Scene {
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
+            meshes_start: 0,
+            meshes_iter: self.meshes.iter().peekable(),
+            glass_start: 0,
+            glass_iter: self.glass.iter().peekable(),
         }
     }
+
+    /// Whether the scene has glass, whose renderers need to read back what
+    /// they have drawn.
+    pub fn has_glass(&self) -> bool {
+        !self.glass.is_empty()
+    }
+
+    /// Splits the scene's batches at its glass, which each needs a render
+    /// pass of its own that reads what the steps before it drew. The first
+    /// step always draws, so that it clears the target.
+    pub fn frame_steps(&self) -> Vec<FrameStep> {
+        let mut steps = Vec::new();
+        let mut batches = Vec::new();
+        let mut quads_start = 0;
+        let mut quads_end = 0;
+        let mut glass_index = 0;
+        for batch in self.batches() {
+            match batch {
+                PrimitiveBatch::Glass(_) => {
+                    steps.push(FrameStep::Draw {
+                        batches: std::mem::take(&mut batches),
+                        quads: quads_start..quads_end,
+                    });
+                    steps.push(FrameStep::Glass(glass_index));
+                    glass_index += 1;
+                    quads_start = quads_end;
+                }
+                batch => {
+                    if let PrimitiveBatch::Quads(range) = &batch {
+                        quads_end = range.end;
+                    }
+                    batches.push(batch);
+                }
+            }
+        }
+        if !batches.is_empty() || steps.is_empty() {
+            steps.push(FrameStep::Draw {
+                batches,
+                quads: quads_start..quads_end,
+            });
+        }
+        steps
+    }
+}
+
+/// A part of a frame, from [`Scene::frame_steps`].
+#[derive(Debug)]
+pub enum FrameStep {
+    /// Batches drawn in one render pass. Glass never appears among them.
+    Draw {
+        /// The batches, in order.
+        batches: Vec<PrimitiveBatch>,
+        /// The quads the step draws. Renderers that draw opaque quads ahead
+        /// of everything else draw only these, since later quads lie above
+        /// glass that must not see them.
+        quads: Range<usize>,
+    },
+    /// The glass batch of this index among the scene's glass batches, which
+    /// reads what the steps before it drew.
+    Glass(usize),
 }
 
 /// Sorts small `(key, index)` pairs instead of the primitives themselves, then moves each
@@ -461,11 +539,19 @@ pub(crate) enum PrimitiveKind {
     MonochromeSprite,
     SubpixelSprite,
     PolychromeSprite,
+    Mesh,
     Surface,
     NativeView,
+    Glass,
 }
 
 impl PrimitiveKind {
+    /// Whether everything painted before a primitive of this kind must be
+    /// drawn before it, and everything painted after must be drawn after.
+    fn is_barrier(self) -> bool {
+        matches!(self, Self::NativeView | Self::Glass)
+    }
+
     /// We guarantee that overlapping primitives are drawn in paint order.
     /// But, to improve GPU draw batching, the renderer sorts primitives that
     /// share a draw order by kind, then by atlas texture, and only then in
@@ -477,6 +563,10 @@ impl PrimitiveKind {
             Self::MonochromeSprite => Self::Underline,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
+            Self::Mesh => Self::PolychromeSprite,
+            // Glass reads what is beneath it, so it can't share a draw order
+            // with other glass it overlaps.
+            Self::Glass => Self::NativeView,
             kind => kind,
         }
     }
@@ -500,6 +590,8 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+    Mesh(PaintMesh),
+    Glass(PaintGlass),
 }
 
 #[expect(missing_docs)]
@@ -515,6 +607,8 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+            Primitive::Mesh(_) => PrimitiveKind::Mesh,
+            Primitive::Glass(_) => PrimitiveKind::Glass,
         }
     }
 
@@ -529,6 +623,8 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
+            Primitive::Mesh(mesh) => &mesh.bounds,
+            Primitive::Glass(glass) => &glass.bounds,
         }
     }
 
@@ -546,6 +642,16 @@ impl Primitive {
             .intersect(&self.content_mask().bounds)
     }
 
+    /// The bounds that decide the primitive's draw order: what it draws, and
+    /// for glass, also the backdrop it reads, so that everything painted
+    /// later within its reach is drawn after it.
+    fn order_bounds(&self) -> Bounds<ScaledPixels> {
+        match self {
+            Primitive::Glass(glass) => glass.backdrop_bounds(),
+            _ => self.clipped_bounds(),
+        }
+    }
+
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.content_mask,
@@ -557,6 +663,8 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
+            Primitive::Mesh(mesh) => &mesh.content_mask,
+            Primitive::Glass(glass) => &glass.content_mask,
         }
     }
 }
@@ -587,6 +695,10 @@ struct BatchIterator<'a> {
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+    meshes_start: usize,
+    meshes_iter: Peekable<slice::Iter<'a, PaintMesh>>,
+    glass_start: usize,
+    glass_iter: Peekable<slice::Iter<'a, PaintGlass>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -628,6 +740,14 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .peek()
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
+            ),
+            (
+                self.meshes_iter.peek().map(|mesh| mesh.order),
+                PrimitiveKind::Mesh,
+            ),
+            (
+                self.glass_iter.peek().map(|glass| glass.order),
+                PrimitiveKind::Glass,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -790,6 +910,39 @@ impl<'a> Iterator for BatchIterator<'a> {
                     native_views_start..native_views_end,
                 ))
             }
+            PrimitiveKind::Mesh => {
+                let meshes_start = self.meshes_start;
+                let mut meshes_end = meshes_start + 1;
+                self.meshes_iter.next();
+                while self
+                    .meshes_iter
+                    .next_if(|mesh| (mesh.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    meshes_end += 1;
+                }
+                self.meshes_start = meshes_end;
+                Some(PrimitiveBatch::Meshes(meshes_start..meshes_end))
+            }
+            PrimitiveKind::Glass => {
+                let glass_start = self.glass_start;
+                let mut glass_end = glass_start + 1;
+                // Glass reads what was drawn before it, so a batch holds only
+                // glass of one draw order, which never overlaps itself.
+                let batch_order = self.glass_iter.next().map(|glass| glass.order);
+                while self
+                    .glass_iter
+                    .next_if(|glass| {
+                        Some(glass.order) == batch_order
+                            && (glass.order, batch_kind) < max_order_and_kind
+                    })
+                    .is_some()
+                {
+                    glass_end += 1;
+                }
+                self.glass_start = glass_end;
+                Some(PrimitiveBatch::Glass(glass_start..glass_end))
+            }
         }
     }
 }
@@ -823,6 +976,11 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
+    /// Meshes, each composited from the texture it was rasterized into.
+    Meshes(Range<usize>),
+    /// Glass that reads everything drawn before it. Glass in one batch never
+    /// overlaps, so all of it reads the same backdrop.
+    Glass(Range<usize>),
 }
 
 impl PrimitiveBatch {
@@ -856,6 +1014,8 @@ impl PrimitiveBatch {
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
+            Self::Meshes(range) => format!("meshes ({})", range.len()),
+            Self::Glass(range) => format!("glass ({})", range.len()),
         }
     }
 }
@@ -1208,6 +1368,18 @@ impl From<PaintNativeView> for Primitive {
     }
 }
 
+impl From<PaintMesh> for Primitive {
+    fn from(mesh: PaintMesh) -> Self {
+        Primitive::Mesh(mesh)
+    }
+}
+
+impl From<PaintGlass> for Primitive {
+    fn from(glass: PaintGlass) -> Self {
+        Primitive::Glass(glass)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -1369,6 +1541,104 @@ mod tests {
             batch_labels(&mut scene),
             ["quads (1)", "native views (1)", "quads (2)"]
         );
+    }
+
+    fn glass(x: f32) -> PaintGlass {
+        let style = crate::GlassStyle {
+            blur: crate::px(2.),
+            refraction: crate::px(2.),
+            ..Default::default()
+        };
+        let mut shapes = [crate::GlassShape::default(); crate::MAX_GLASS_SHAPES];
+        shapes[0].bounds = square(x);
+        PaintGlass {
+            order: 0,
+            bounds: square(x),
+            content_mask: ContentMask {
+                bounds: square(x).dilate(ScaledPixels(100.)),
+            },
+            shapes,
+            shape_count: 1,
+            style,
+            scale_factor: 1.,
+        }
+    }
+
+    #[test]
+    fn glass_in_a_layer_reads_what_was_painted_before_it_and_is_covered_by_what_follows() {
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(glass(0.));
+        scene.insert_primitive(underline(0.));
+        scene.pop_layer();
+        assert_eq!(
+            batch_labels(&mut scene),
+            ["quads (1)", "glass (1)", "underlines (1)"]
+        );
+    }
+
+    #[test]
+    fn what_is_painted_within_the_reach_of_glass_is_drawn_after_it() {
+        // The quad doesn't touch the glass, but lies where the glass reads its
+        // backdrop, so the glass must not see it.
+        let mut scene = Scene::default();
+        scene.insert_primitive(glass(0.));
+        scene.insert_primitive(quad(12.));
+        assert_eq!(batch_labels(&mut scene), ["glass (1)", "quads (1)"]);
+    }
+
+    #[test]
+    fn overlapping_glass_is_drawn_in_separate_batches() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(glass(0.));
+        scene.insert_primitive(glass(5.));
+        // Glass far from both shares the first batch.
+        scene.insert_primitive(glass(200.));
+        assert_eq!(batch_labels(&mut scene), ["glass (2)", "glass (1)"]);
+    }
+
+    #[test]
+    fn frame_steps_split_at_glass_and_keep_each_steps_quads() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(glass(0.));
+        scene.insert_primitive(quad(0.));
+        scene.finish();
+        let steps: Vec<String> = scene
+            .frame_steps()
+            .iter()
+            .map(|step| match step {
+                FrameStep::Draw { batches, quads } => format!(
+                    "draw {:?} with quads {quads:?}",
+                    batches
+                        .iter()
+                        .map(PrimitiveBatch::label)
+                        .collect::<Vec<_>>()
+                ),
+                FrameStep::Glass(index) => format!("glass {index}"),
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                r#"draw ["quads (1)"] with quads 0..1"#,
+                "glass 0",
+                r#"draw ["quads (1)"] with quads 1..2"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_frame_of_only_glass_still_starts_with_a_draw() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(glass(0.));
+        scene.finish();
+        let steps = scene.frame_steps();
+        assert!(matches!(
+            steps.as_slice(),
+            [FrameStep::Draw { batches, .. }, FrameStep::Glass(0)] if batches.is_empty()
+        ));
     }
 
     #[test]

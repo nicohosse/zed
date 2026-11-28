@@ -440,6 +440,8 @@ impl DirectXRenderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                // Meshes and glass are left out until this renderer draws them.
+                PrimitiveBatch::Meshes(_) | PrimitiveBatch::Glass(_) => Ok(()),
             }
             .with_context(|| {
                 format!(

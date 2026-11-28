@@ -1547,6 +1547,8 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
+                    // Meshes and glass are left out until this renderer draws them.
+                    PrimitiveBatch::Meshes(_) | PrimitiveBatch::Glass(_) => {}
                 }
             }
         }
