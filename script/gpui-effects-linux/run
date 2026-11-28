@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Runs gpui_wgpu's glass and mesh pixel tests in a Linux container on
+# lavapipe, since they need a headless GPU adapter that macOS lacks.
+#
+# Usage: script/gpui-effects-linux/run [build folder]
+# The build folder, default `target/gpui-effects-linux`, keeps the Linux
+# build and the cargo registry between runs.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+build="${1:-$root/target/gpui-effects-linux}"
+mkdir -p "$build/target" "$build/cargo-registry" "$build/cargo-git"
+
+image="gpui-effects-linux"
+docker build --quiet --tag "$image" "$root/script/gpui-effects-linux" > /dev/null
+
+docker run --rm \
+    --volume "$root:/zed:ro" \
+    --volume "$build/target:/target" \
+    --volume "$build/cargo-registry:/usr/local/cargo/registry" \
+    --volume "$build/cargo-git:/usr/local/cargo/git" \
+    --env CARGO_TARGET_DIR=/target \
+    --env RUSTUP_TOOLCHAIN=1.100.0 \
+    --env CARGO_PROFILE_DEV_DEBUG=0 \
+    --env CARGO_PROFILE_TEST_DEBUG=0 \
+    "$image" \
+    cargo test --locked -p gpui_wgpu effects_tests
