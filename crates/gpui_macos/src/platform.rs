@@ -11,12 +11,12 @@ use ctor::ctor;
 use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem,
-    OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
-    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
-    popup::PopupNotSupportedError,
+    AccessibilityDisplay, Action, ActivationPolicy, ActivityGuard, AnyWindowHandle,
+    BackgroundExecutor, ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
+    KeyContext, Keymap, Menu, MenuItem, OsMenu, OwnedMenu, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    PlatformWindow, PowerMode, Result, SystemMenuType, Task, ThermalState, WindowAppearance,
+    WindowKind, WindowParams, WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_apple::{
     keychain,
@@ -35,7 +35,8 @@ use objc2_app_kit::{
     NSAppearanceNameVibrantLight, NSApplication, NSApplicationActivationPolicy,
     NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController,
     NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace, NSWorkspaceDidWakeNotification,
+    NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace,
+    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
     NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
@@ -151,6 +152,11 @@ unsafe fn build_classes() {
             );
 
             decl.add_method(
+                sel!(onAccessibilityDisplayChange:),
+                on_accessibility_display_change as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
+
+            decl.add_method(
                 sel!(onSystemSleep:),
                 on_system_sleep as extern "C-unwind" fn(_, Sel, *mut AnyObject),
             );
@@ -182,6 +188,7 @@ pub(crate) struct MacPlatformState {
     power_mode_observer: Option<ProcessInfoObserver>,
     on_displays_changed: Option<Box<dyn FnMut()>>,
     on_system_sleep: Option<Box<dyn FnMut()>>,
+    on_accessibility_display_change: Option<Box<dyn FnMut()>>,
     on_system_wake: Option<Box<dyn FnMut()>>,
     system_power_observers_registered: bool,
     quit: Option<Box<dyn FnMut() -> bool>>,
@@ -260,6 +267,7 @@ impl MacPlatform {
             power_mode_observer: None,
             on_displays_changed: None,
             on_system_sleep: None,
+            on_accessibility_display_change: None,
             on_system_wake: None,
             system_power_observers_registered: false,
             menus: None,
@@ -1069,6 +1077,19 @@ impl Platform for MacPlatform {
         self.0.lock().thermal_observer = Some(observer);
     }
 
+    fn accessibility_display(&self) -> AccessibilityDisplay {
+        let workspace = NSWorkspace::sharedWorkspace();
+        AccessibilityDisplay {
+            reduce_motion: workspace.accessibilityDisplayShouldReduceMotion(),
+            reduce_transparency: workspace.accessibilityDisplayShouldReduceTransparency(),
+            increase_contrast: workspace.accessibilityDisplayShouldIncreaseContrast(),
+        }
+    }
+
+    fn on_accessibility_display_change(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().on_accessibility_display_change = Some(callback);
+    }
+
     fn on_system_sleep(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().on_system_sleep = Some(callback);
         self.ensure_system_power_observers();
@@ -1379,6 +1400,17 @@ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyO
             name: ns_string("NSApplicationDidChangeScreenParametersNotification"),
             object: ptr::null_mut::<AnyObject>()
         ];
+        // SAFETY: the delegate class declares `onAccessibilityDisplayChange:`
+        // with the notification-handler signature.
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserver_selector_name_object(
+                this,
+                objc2::sel!(onAccessibilityDisplayChange:),
+                Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+                None,
+            );
+
         let platform = get_mac_platform(this);
         let callback = {
             let mut state = platform.0.lock();
@@ -1481,6 +1513,33 @@ extern "C-unwind" fn on_screen_parameters_change(this: &AnyObject, _: Sel, _: *m
                 .0
                 .lock()
                 .on_displays_changed
+                .get_or_insert(callback);
+        }
+    }
+}
+
+// Posted on the workspace's notification center when the user changes
+// reduce motion, reduce transparency or increase contrast.
+extern "C-unwind" fn on_accessibility_display_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
+    let platform = unsafe { get_mac_platform(this) };
+    let platform_ptr = platform as *const MacPlatform as *mut c_void;
+    // SAFETY: platform lives for the process lifetime while callbacks are registered.
+    unsafe {
+        DispatchQueue::main().exec_async_f(platform_ptr, on_accessibility_display_change);
+    }
+
+    extern "C" fn on_accessibility_display_change(context: *mut c_void) {
+        // SAFETY: context is the MacPlatform pointer queued above.
+        let platform = unsafe { &*(context as *const MacPlatform) };
+        let mut lock = platform.0.lock();
+        if let Some(mut callback) = lock.on_accessibility_display_change.take() {
+            drop(lock);
+            callback();
+            platform
+                .0
+                .lock()
+                .on_accessibility_display_change
                 .get_or_insert(callback);
         }
     }
