@@ -1089,3 +1089,182 @@ fn begin_pass<'a>(
         ..Default::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use naga::back::{hlsl, msl};
+    use std::path::PathBuf;
+
+    /// Set to rewrite the translated shaders instead of checking them.
+    const UPDATE_VARIABLE: &str = "GPUI_UPDATE_EFFECT_SHADERS";
+
+    fn effect_module() -> (naga::Module, naga::valid::ModuleInfo) {
+        let module = naga::front::wgsl::parse_str(include_str!("shaders_effects.wgsl"))
+            .expect("effect shaders parse");
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("effect shaders validate");
+        (module, info)
+    }
+
+    fn resource(group: u32, binding: u32) -> naga::ResourceBinding {
+        naga::ResourceBinding { group, binding }
+    }
+
+    /// The effect shaders in the Metal Shading Language. Every entry point
+    /// reads the globals from buffer 10, its uniform block from buffer 11,
+    /// its textures from textures 0 and 1 and its sampler from sampler 0.
+    /// The buffers sit above the slots the renderer's own shaders use, so
+    /// effects drawn within its passes leave those bindings alone. Mesh
+    /// vertices arrive through the vertex descriptor's attributes 0 to 2.
+    fn metal_source(module: &naga::Module, info: &naga::valid::ModuleInfo) -> String {
+        let buffer = |slot| msl::BindTarget {
+            buffer: Some(slot),
+            ..Default::default()
+        };
+        let texture = |slot| msl::BindTarget {
+            texture: Some(slot),
+            ..Default::default()
+        };
+        let resources: msl::BindingMap = [
+            (resource(0, 0), buffer(10)),
+            (resource(1, 0), buffer(11)),
+            (resource(2, 0), texture(0)),
+            (resource(2, 1), texture(1)),
+            (
+                resource(2, 2),
+                msl::BindTarget {
+                    sampler: Some(msl::BindSamplerTarget::Resource(0)),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let per_entry_point_map = module
+            .entry_points
+            .iter()
+            .map(|entry_point| {
+                (
+                    entry_point.name.clone(),
+                    msl::EntryPointResources {
+                        resources: resources.clone(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let options = msl::Options {
+            lang_version: (2, 1),
+            per_entry_point_map,
+            ..Default::default()
+        };
+        let (source, _) =
+            msl::write_string(module, info, &options, &msl::PipelineOptions::default())
+                .expect("effect shaders translate to Metal");
+        source
+    }
+
+    /// The effect shaders in HLSL for Direct3D 11: the globals in `b2`, the
+    /// uniform block in `b3`, the textures in `t4` and `t5` and the sampler
+    /// in `s1`. These lie beside the registers the renderer's own shaders
+    /// use, so effects drawn within its passes leave those bindings alone.
+    /// Mesh vertices arrive with the semantics `LOC0` to `LOC2`.
+    fn direct_x_source(module: &naga::Module, info: &naga::valid::ModuleInfo) -> String {
+        let register = |register| hlsl::BindTarget {
+            space: 0,
+            register,
+            binding_array_size: None,
+            dynamic_storage_buffer_offsets_index: None,
+            restrict_indexing: false,
+        };
+        let options = hlsl::Options {
+            shader_model: hlsl::ShaderModel::V5_0,
+            binding_map: [
+                (resource(0, 0), register(2)),
+                (resource(1, 0), register(3)),
+                (resource(2, 0), register(4)),
+                (resource(2, 1), register(5)),
+                (resource(2, 2), register(1)),
+            ]
+            .into_iter()
+            .collect(),
+            sampler_buffer_binding_map: [(hlsl::SamplerIndexBufferKey { group: 2 }, register(2))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let mut source = String::new();
+        hlsl::Writer::new(&mut source, &options, &hlsl::PipelineOptions::default())
+            .write(module, info, None)
+            .expect("effect shaders translate to HLSL");
+        // Naga reaches samplers through a Direct3D 12 sampler heap. Direct3D
+        // 11 binds the sampler directly, so the heap's declarations give way
+        // to one plain sampler.
+        let mut lines = Vec::new();
+        let mut replaced = false;
+        for line in source.lines() {
+            if line.contains("nagaSamplerHeap")
+                || line.contains("nagaComparisonSamplerHeap")
+                || line.contains("nagaGroup2SamplerIndexArray")
+            {
+                if line.starts_with("static const SamplerState s_linear ") {
+                    lines.push("SamplerState s_linear : register(s1);");
+                    replaced = true;
+                }
+                continue;
+            }
+            lines.push(line);
+        }
+        assert!(replaced, "naga declared the sampler in an unexpected way");
+        let source = lines.join("\n") + "\n";
+        assert!(
+            !source.contains("space"),
+            "Direct3D 11 shaders can't use register spaces"
+        );
+        source
+    }
+
+    fn with_header(source: &str, comment: &str) -> String {
+        format!(
+            "{comment} Generated from crates/gpui_wgpu/src/shaders_effects.wgsl. Do not edit.\n\
+             {comment} Regenerate with `{UPDATE_VARIABLE}=1 cargo test -p gpui_wgpu effect_shaders`.\n\n\
+             {source}"
+        )
+    }
+
+    fn check_translation(relative_path: &str, expected: String) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative_path);
+        if std::env::var_os(UPDATE_VARIABLE).is_some() {
+            std::fs::write(&path, expected).expect("write translated shaders");
+            return;
+        }
+        let actual = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            actual == expected,
+            "{} is out of date with shaders_effects.wgsl. Run `{UPDATE_VARIABLE}=1 cargo test -p gpui_wgpu effect_shaders`.",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn effect_shaders_are_valid_wgsl() {
+        effect_module();
+    }
+
+    #[test]
+    fn effect_shaders_for_metal_and_direct_x_match_the_wgsl() {
+        let (module, info) = effect_module();
+        check_translation(
+            "../gpui_apple/src/shaders_effects.metal",
+            with_header(&metal_source(&module, &info), "//"),
+        );
+        check_translation(
+            "../gpui_windows/src/shaders_effects.hlsl",
+            with_header(&direct_x_source(&module, &info), "//"),
+        );
+    }
+}
