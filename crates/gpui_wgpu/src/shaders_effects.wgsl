@@ -27,6 +27,12 @@ const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 const HALF_PI: f32 = 1.5707964;
 const GLASS_IOR: f32 = 1.5;
 const BACKDROP_DETAIL_LEVEL: f32 = 3.0;
+// How much detail, as the linear-light distance between the backdrop and
+// its coarse pyramid level, starts and completes the full blur where the
+// blur adapts.
+const BUSY_DETAIL: vec2<f32> = vec2<f32>(0.02, 0.12);
+// The pyramid levels whose difference measures how busy the backdrop is.
+const BUSY_LEVELS: vec2<f32> = vec2<f32>(2.0, 5.0);
 
 fn srgb_to_linear(srgb: vec3<f32>) -> vec3<f32> {
     let cutoff = srgb < vec3<f32>(0.04045);
@@ -172,6 +178,7 @@ struct GlassParams {
     surface: vec4<f32>,
     shading: vec4<f32>,
     state: vec4<f32>,
+    motion: vec4<f32>,
     // Per shape: origin and size, then the top left, top right, bottom
     // right and bottom left corner radii.
     shapes: array<vec4<f32>, 8>,
@@ -277,6 +284,32 @@ fn adaptive_shadow(position: vec2<f32>) -> f32 {
     return mix(1.0, adapted, glass.shading.w);
 }
 
+// How thick the tint must be over `backdrop` so text keeps its contrast:
+// `alpha` where that is enough, thicker where the backdrop would leave the
+// text too faint. `bound` is the luminance the glass beneath the text may
+// reach, positive for light text, which needs the glass at most that
+// bright, and negative for dark text, which needs it at least that bright;
+// 0 holds nothing. The glass's luminance moves linearly with the tint's
+// alpha, so the alpha that meets the bound is found exactly.
+fn legible_alpha(backdrop: vec3<f32>, tint: vec3<f32>, alpha: f32, bound: f32) -> f32 {
+    if (bound == 0.0) {
+        return alpha;
+    }
+    let under = dot(backdrop, LUMA);
+    let over = dot(tint, LUMA);
+    let limit = abs(bound);
+    let seen = mix(under, over, alpha);
+    // Light text: the glass must not be brighter than the limit.
+    if (bound > 0.0 && seen > limit && under > over) {
+        return clamp((under - limit) / (under - over), alpha, 1.0);
+    }
+    // Dark text: the glass must not be darker than the limit.
+    if (bound < 0.0 && seen < limit && over > under) {
+        return clamp((limit - under) / (over - under), alpha, 1.0);
+    }
+    return alpha;
+}
+
 @fragment
 fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let position = input.position.xy;
@@ -313,13 +346,34 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
 
     // Refraction pulls in the backdrop from further out along the normal,
     // and disperses each channel by a slightly different amount.
-    let displacement = normal * glass.optics.w * bend * materialize;
+    // Moving glass drags its refraction along behind it, as a lens moved
+    // over a page does.
+    let displacement = (normal * glass.optics.w + glass.motion.xy) * bend * materialize;
     let dispersion = glass.surface.x;
     var body = vec3<f32>(
         blurred_backdrop(position + displacement * (1.0 + dispersion)).r,
         blurred_backdrop(position + displacement).g,
         blurred_backdrop(position + displacement * (1.0 - dispersion)).b,
     );
+    // The blur adapts to what lies beneath: plain content shows through
+    // clear, and only busy content, whose detail would show through text,
+    // takes the full blur.
+    let blur_adaptivity = glass.glow.w;
+    if (blur_adaptivity > 0.0) {
+        let sharp = vec3<f32>(
+            backdrop_level(position + displacement * (1.0 + dispersion), 0.0).r,
+            backdrop_level(position + displacement, 0.0).g,
+            backdrop_level(position + displacement * (1.0 - dispersion), 0.0).b,
+        );
+        let busy = smoothstep(
+            BUSY_DETAIL.x,
+            BUSY_DETAIL.y,
+            // Measured between two coarse levels, so the blur changes
+            // smoothly across a passage rather than glyph by glyph.
+            length(backdrop_level(position, BUSY_LEVELS.x) - backdrop_level(position, BUSY_LEVELS.y)),
+        );
+        body = mix(sharp, body, mix(1.0, busy, blur_adaptivity));
+    }
     if (materialize < 1.0) {
         body = mix(backdrop_level(position, 0.0), body, materialize);
     }
@@ -334,7 +388,12 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let tint_luma = max(dot(tint, LUMA), 1e-4);
     let tone = mix(tint_luma, backdrop_luma, glass.state.y * glass.shading.w);
     let toned_tint = min(tint * (tone / tint_luma), vec3<f32>(1.0));
-    body = mix(body, toned_tint, glass.tint.a * materialize);
+    // Legibility is judged on the backdrop's broad lightness, not pixel by
+    // pixel, so the tint is even across a passage and never outlines what
+    // lies beneath it.
+    let broad = backdrop_level(position, BACKDROP_DETAIL_LEVEL);
+    let tint_alpha = legible_alpha(broad, toned_tint, glass.tint.a, glass.state.w);
+    body = mix(body, toned_tint, tint_alpha * materialize);
 
     // Light: the rim facing away from the light is shaded, the Fresnel
     // highlight is brightest where the rim faces the light, with a weaker
@@ -353,10 +412,18 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     highlight += line * (0.35 + 0.65 * saturate(toward + 0.5 * away));
     body += srgb_to_linear(glass.rim.rgb) * highlight * rim_strength;
 
-    // The glow where the glass is touched spreads towards the rim.
+    // A touch is light entering the glass where it lands: it fades with
+    // distance as a Gaussian, so it has no edge of its own, glows faintly
+    // through the flat middle, and lights the rim most where the rim faces
+    // away from the touch, as light carried through the glass leaves it
+    // there, and most where the rim curves steeply.
     if (glass.glow_color.a > 0.0) {
-        let reach = 1.0 - smoothstep(0.0, glass.glow.z, length(position - glass.glow.xy));
-        let glow = glass.glow_color.a * materialize * reach * (0.4 + 0.6 * rim_side);
+        let offset = position - glass.glow.xy;
+        let spread = max(glass.glow.z, 1.0);
+        let falloff = exp(-2.5 * dot(offset, offset) / (spread * spread));
+        let away_from_touch = saturate(dot(normal, offset / max(length(offset), 1e-3)));
+        let edge = rim_side * rim_side * (0.35 + 0.65 * away_from_touch);
+        let glow = glass.glow_color.a * materialize * falloff * (0.25 + 1.5 * edge);
         body += srgb_to_linear(glass.glow_color.rgb) * glow;
     }
 

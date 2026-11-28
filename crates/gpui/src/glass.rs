@@ -43,6 +43,11 @@ pub struct GlassStyle {
     pub tone_range: f32,
     /// The standard deviation of the Gaussian blur applied to the backdrop.
     pub blur: Pixels,
+    /// How far the blur adapts to what lies beneath, from 0 (the full blur
+    /// everywhere) to 1 (the full blur only over busy content, so the glass
+    /// stays clear over plain content and blurs only where detail would
+    /// show through its text).
+    pub blur_adaptivity: f32,
     /// How saturated the backdrop is beneath the tint. 1 leaves it unchanged.
     pub saturation: f32,
     /// How wide the curved rim is. Refraction and the rim light happen there.
@@ -82,6 +87,63 @@ pub struct GlassStyle {
     /// How far the glass has materialized, from 0 (invisible) to 1. Glass
     /// appears by gaining its lensing, blur and light, not by fading in.
     pub materialize: f32,
+    /// How far the refraction lags behind the glass, as when the glass
+    /// moves over content or content scrolls beneath it: the backdrop the
+    /// rim bends is drawn from this much further along, scaled by how much
+    /// the rim bends. Zero when nothing moves.
+    pub parallax: Point<Pixels>,
+    /// Text the glass must keep legible, if any: where the backdrop would
+    /// leave that text below its contrast, the tint thickens just enough to
+    /// restore it, so glass can stay clear over plain content and still
+    /// hold its text over bright or busy content.
+    pub legibility: Option<GlassLegibility>,
+}
+
+/// Text that glass keeps legible over any backdrop.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GlassLegibility {
+    /// The text's color.
+    pub text: Hsla,
+    /// The contrast ratio the text keeps against the glass beneath it, such
+    /// as 4.5 for body text under WCAG 2.
+    pub contrast: f32,
+}
+
+impl GlassLegibility {
+    /// The bound the glass shader holds the luminance beneath the text to,
+    /// in linear light: positive for light text, which the glass keeps at
+    /// most that bright, and negative for dark text, which it keeps at least
+    /// that bright. 0 holds nothing.
+    pub fn luminance_bound(&self) -> f32 {
+        let text = relative_luminance(self.text);
+        let contrast = self.contrast.max(1.);
+        let darkest = (text + 0.05) / contrast - 0.05;
+        let brightest = contrast * (text + 0.05) - 0.05;
+
+        // Text keeps its contrast on the side of the glass it can reach:
+        // light text over glass darker than it, dark text over lighter.
+        if darkest > 0. {
+            darkest.max(f32::EPSILON)
+        } else if brightest < 1. {
+            -brightest.max(f32::EPSILON)
+        } else {
+            0.
+        }
+    }
+}
+
+/// The relative luminance of `color` as WCAG 2 defines it, in linear light.
+fn relative_luminance(color: Hsla) -> f32 {
+    let rgba = crate::Rgba::from(color);
+    let linear = |channel: f32| {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+
+    0.2126 * linear(rgba.r) + 0.7152 * linear(rgba.g) + 0.0722 * linear(rgba.b)
 }
 
 impl Default for GlassStyle {
@@ -95,6 +157,7 @@ impl Default for GlassStyle {
             },
             tone_range: 0.2,
             blur: px(12.),
+            blur_adaptivity: 0.,
             saturation: 1.6,
             bevel: px(14.),
             refraction: px(10.),
@@ -122,6 +185,8 @@ impl Default for GlassStyle {
             adaptivity: 1.,
             glow: None,
             materialize: 1.,
+            parallax: Point::default(),
+            legibility: None,
         }
     }
 }
@@ -243,7 +308,7 @@ impl PaintGlass {
                 glow.center.x.0 * scale,
                 glow.center.y.0 * scale,
                 device(glow.radius).max(1.),
-                0.,
+                style.blur_adaptivity.clamp(0., 1.),
             ],
             light: [light.sin(), -light.cos(), style.specular, style.shade],
             optics: [
@@ -268,8 +333,11 @@ impl PaintGlass {
                 style.materialize.clamp(0., 1.),
                 style.tone_range.clamp(0., 1.),
                 self.shape_count.clamp(1, MAX_GLASS_SHAPES as u32) as f32,
-                0.,
+                style
+                    .legibility
+                    .map_or(0., |legibility| legibility.luminance_bound()),
             ],
+            motion: [device(style.parallax.x), device(style.parallax.y), 0., 0.],
             shapes,
         }
     }
@@ -314,7 +382,7 @@ pub struct GlassUniforms {
     pub shadow: [f32; 4],
     /// The glow, with its strength as alpha.
     pub glow_color: [f32; 4],
-    /// The glow's centre and radius.
+    /// The glow's centre and radius, and the blur adaptivity.
     pub glow: [f32; 4],
     /// The direction towards the light, the specular strength and the shade.
     pub light: [f32; 4],
@@ -324,8 +392,11 @@ pub struct GlassUniforms {
     pub surface: [f32; 4],
     /// The shadow's deviation and offset, and the adaptivity.
     pub shading: [f32; 4],
-    /// The materialization, the tone range and the shape count.
+    /// The materialization, the tone range, the shape count and the
+    /// luminance bound of [`GlassLegibility::luminance_bound`].
     pub state: [f32; 4],
+    /// The parallax, and two unused values.
+    pub motion: [f32; 4],
     /// Each shape's origin, size and corner radii.
     pub shapes: [[f32; 8]; MAX_GLASS_SHAPES],
 }
@@ -847,6 +918,17 @@ mod tests {
     fn uniforms_have_no_padding() {
         assert_eq!(std::mem::size_of::<GlassUniforms>(), (15 * 4 + 32) * 4);
         assert_eq!(std::mem::size_of::<BlurUniforms>(), 32);
+    }
+
+    #[test]
+    fn legible_text_bounds_the_glass_on_the_side_it_can_reach() {
+        let bound = |text, contrast| GlassLegibility { text, contrast }.luminance_bound();
+
+        // White text needs the glass at most this bright, black text at
+        // least this bright, and text no glass can serve holds nothing.
+        assert!((bound(crate::white(), 4.5) - (1.05 / 4.5 - 0.05)).abs() < 1e-4);
+        assert!((bound(crate::black(), 4.5) + (4.5 * 0.05 - 0.05)).abs() < 1e-4);
+        assert_eq!(bound(crate::hsla(0., 0., 0.5, 1.), 21.), 0.);
     }
 
     #[test]

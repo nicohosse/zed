@@ -2,9 +2,9 @@
 
 use super::*;
 use gpui::{
-    BorderStyle, ContentMask, Corners, Edges, GlassShape, GlassStyle, Hsla, MAX_GLASS_SHAPES, Mesh,
-    MeshLighting, MeshVertex, PaintGlass, PaintMesh, PlatformHeadlessRenderer, Quad, Rgba, point,
-    px,
+    BorderStyle, ContentMask, Corners, Edges, GlassGlow, GlassLegibility, GlassShape, GlassStyle,
+    Hsla, MAX_GLASS_SHAPES, Mesh, MeshLighting, MeshVertex, PaintGlass, PaintMesh,
+    PlatformHeadlessRenderer, Quad, Rgba, point, px,
 };
 use std::sync::Arc;
 
@@ -144,6 +144,40 @@ fn glass_blurs_with_the_deviation_it_asks_for() -> anyhow::Result<()> {
 }
 
 #[test]
+fn adaptive_blur_stays_clear_over_plain_content_and_blurs_busy_content() -> anyhow::Result<()> {
+    let mut scene = Scene::default();
+    // Plain grey on the left, fine stripes on the right.
+    scene.insert_primitive(quad(rect(0., 0., 80., 96.), gpui::hsla(0., 0., 0.5, 1.)));
+    for stripe in 0..20 {
+        let color = if stripe % 2 == 0 {
+            gpui::black()
+        } else {
+            gpui::white()
+        };
+        scene.insert_primitive(quad(rect(80. + stripe as f32 * 4., 0., 4., 96.), color));
+    }
+    scene.insert_primitive(glass(
+        rect(8., 16., 144., 64.),
+        0.,
+        GlassStyle {
+            blur: px(6.),
+            blur_adaptivity: 1.,
+            ..plain_glass()
+        },
+    ));
+    let image = render(&mut scene)?;
+    let green = |x: u32| channel(&image, x, 48, 1);
+
+    // Over plain grey the glass is clear: the grey shows as it is.
+    assert!((green(40) - 0.5).abs() < 0.03, "{}", green(40));
+    // Over the stripes it blurs them: neighbouring stripes come close.
+    let swing = (120..128).map(green).fold(0.0_f32, f32::max)
+        - (120..128).map(green).fold(1.0_f32, f32::min);
+    assert!(swing < 0.3, "the stripes still swing by {swing}");
+    Ok(())
+}
+
+#[test]
 fn glass_without_blur_shows_its_backdrop_as_it_is() -> anyhow::Result<()> {
     let mut scene = Scene::default();
     split_backdrop(&mut scene);
@@ -202,6 +236,47 @@ fn glass_tints_like_colored_glass() -> anyhow::Result<()> {
 }
 
 #[test]
+fn glass_thickens_its_tint_to_keep_its_text_legible() -> anyhow::Result<()> {
+    let thin_dark_glass = GlassStyle {
+        tint: gpui::black().opacity(0.3),
+        ..plain_glass()
+    };
+    let white_text = GlassLegibility {
+        text: gpui::white(),
+        contrast: 4.5,
+    };
+    let luminance = |image: &image::RgbaImage, x: u32| srgb_to_linear(channel(image, x, 48, 1));
+
+    let mut plain = Scene::default();
+    split_backdrop(&mut plain);
+    plain.insert_primitive(glass(rect(20., 16., 120., 64.), 0., thin_dark_glass));
+    let plain = render(&mut plain)?;
+
+    let mut legible = Scene::default();
+    split_backdrop(&mut legible);
+    legible.insert_primitive(glass(
+        rect(20., 16., 120., 64.),
+        0.,
+        GlassStyle {
+            legibility: Some(white_text),
+            ..thin_dark_glass
+        },
+    ));
+    let legible = render(&mut legible)?;
+
+    // Over white, thin glass is too bright for white text, so the tint
+    // thickens until the text keeps its contrast, and no further.
+    let limit = white_text.luminance_bound();
+    assert!(luminance(&plain, 120) > limit + 0.1);
+    let over_white = luminance(&legible, 120);
+    assert!(over_white <= limit + 0.02, "{over_white} above {limit}");
+    assert!(over_white >= limit - 0.05, "{over_white} far below {limit}");
+    // Over black the text already holds, and the glass stays as thin.
+    assert!((luminance(&legible, 40) - luminance(&plain, 40)).abs() < 0.01);
+    Ok(())
+}
+
+#[test]
 fn glass_refracts_what_lies_beyond_its_rim() -> anyhow::Result<()> {
     let refracted = |refraction: f32| -> anyhow::Result<f32> {
         let mut scene = Scene::default();
@@ -222,6 +297,39 @@ fn glass_refracts_what_lies_beyond_its_rim() -> anyhow::Result<()> {
     };
     assert!(refracted(0.)? < 0.02);
     assert!(refracted(12.)? > 0.5);
+    Ok(())
+}
+
+#[test]
+fn a_touch_lights_the_glass_softly_and_its_far_rim_most() -> anyhow::Result<()> {
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(rect(0., 0., 160., 96.), gpui::black()));
+    scene.insert_primitive(glass(
+        rect(20., 16., 120., 64.),
+        24.,
+        GlassStyle {
+            glow: Some(GlassGlow {
+                center: point(px(60.), px(48.)),
+                radius: px(48.),
+                color: gpui::white(),
+            }),
+            bevel: px(14.),
+            ..plain_glass()
+        },
+    ));
+    let image = render(&mut scene)?;
+    let green = |x: u32| channel(&image, x, 48, 1);
+
+    // Through the flat middle the light fades smoothly with distance, with
+    // no edge where a circle would end.
+    let steps: Vec<f32> = (60..100).step_by(4).map(green).collect();
+    for pair in steps.windows(2) {
+        assert!(pair[1] <= pair[0] + 1e-3, "{steps:?}");
+        assert!(pair[0] - pair[1] < 0.08, "a step in the light: {steps:?}");
+    }
+    // The rim facing away from the touch lights more than the middle near
+    // it does.
+    assert!(green(22) > green(70), "{} <= {}", green(22), green(70));
     Ok(())
 }
 
