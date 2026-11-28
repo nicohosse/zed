@@ -3,3 +3,8 @@
 
 # Ensure the WSL script always has LF line endings, even on Windows
 crates/zed/resources/windows/zed.sh text eol=lf
+
+# The Metal and HLSL effect shaders are translated from the WGSL source by
+# a test in gpui_wgpu; write them again with GPUI_UPDATE_EFFECT_SHADERS=1.
+crates/gpui_apple/src/shaders_effects.metal linguist-generated
+crates/gpui_windows/src/shaders_effects.hlsl linguist-generated
