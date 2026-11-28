@@ -2,7 +2,7 @@
 //!
 //! This module uses the [ashpd] crate
 
-use ashpd::desktop::settings::{ColorScheme, Settings};
+use ashpd::desktop::settings::{APPEARANCE_NAMESPACE, ColorScheme, Contrast, Settings};
 use calloop::channel::{Channel, Sender};
 use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use futures::future::BoxFuture;
@@ -19,7 +19,14 @@ pub enum Event {
     ButtonLayout(String),
     #[cfg_attr(feature = "x11", allow(dead_code))]
     TextScaleFactor(f32),
+    /// Whether the desktop asks for higher contrast.
+    IncreaseContrast(bool),
+    /// Whether the desktop asks for less motion.
+    ReduceMotion(bool),
 }
+
+/// The portal's reduced-motion preference: 0 is no preference, 1 is reduce.
+const REDUCED_MOTION_KEY: &str = "reduced-motion";
 
 /// Forwards desktop settings from the portal to the event loop.
 ///
@@ -143,6 +150,65 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
             }
             anyhow::Ok(())
         }));
+    }
+
+    if let Ok(contrast) = settings.contrast().await {
+        sender.send(Event::IncreaseContrast(contrast == Contrast::High))?;
+    }
+    if let Ok(mut contrast_changed) = settings.receive_contrast_changed().await {
+        let sender = sender.clone();
+        listeners.push(Box::pin(async move {
+            while let Some(contrast) = contrast_changed.next().await {
+                sender.send(Event::IncreaseContrast(contrast == Contrast::High))?;
+            }
+            anyhow::Ok(())
+        }));
+    }
+
+    // Portals from 1.20 report reduced motion themselves. Older GNOME
+    // portals only expose GNOME's own switch for animations.
+    match settings
+        .read::<u32>(APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY)
+        .await
+    {
+        Ok(reduced_motion) => {
+            sender.send(Event::ReduceMotion(reduced_motion == 1))?;
+            if let Ok(mut reduced_motion_changed) = settings
+                .receive_setting_changed_with_args::<u32>(APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY)
+                .await
+            {
+                let sender = sender.clone();
+                listeners.push(Box::pin(async move {
+                    while let Some(reduced_motion) = reduced_motion_changed.next().await {
+                        sender.send(Event::ReduceMotion(reduced_motion? == 1))?;
+                    }
+                    anyhow::Ok(())
+                }));
+            }
+        }
+        Err(_) => {
+            if let Ok(animations) = settings
+                .read::<bool>("org.gnome.desktop.interface", "enable-animations")
+                .await
+            {
+                sender.send(Event::ReduceMotion(!animations))?;
+            }
+            if let Ok(mut animations_changed) = settings
+                .receive_setting_changed_with_args::<bool>(
+                    "org.gnome.desktop.interface",
+                    "enable-animations",
+                )
+                .await
+            {
+                let sender = sender.clone();
+                listeners.push(Box::pin(async move {
+                    while let Some(animations) = animations_changed.next().await {
+                        sender.send(Event::ReduceMotion(!animations?))?;
+                    }
+                    anyhow::Ok(())
+                }));
+            }
+        }
     }
 
     let mut appearance_changed = settings.receive_color_scheme_changed().await?;

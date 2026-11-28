@@ -36,11 +36,12 @@ use crate::linux::{
     select_backend,
 };
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    AccessibilityDisplay, Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor,
+    ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem,
+    OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
+    Task, ThermalState, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes,
+    WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, px};
@@ -70,6 +71,7 @@ pub(crate) struct PlatformHandlers {
     pub(crate) validate_app_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     pub(crate) keyboard_layout_change: Option<Box<dyn FnMut()>>,
     pub(crate) text_scale_factor_change: Option<Box<dyn FnMut()>>,
+    pub(crate) accessibility_display_change: Option<Box<dyn FnMut()>>,
     pub(crate) system_sleep: Option<Box<dyn FnMut()>>,
     pub(crate) system_wake: Option<Box<dyn FnMut()>>,
     pub(crate) power_mode_change: Option<Box<dyn FnMut()>>,
@@ -96,6 +98,7 @@ pub(crate) struct LinuxCommon {
     pub(crate) auto_hide_scrollbars: bool,
     pub(crate) button_layout: WindowButtonLayout,
     pub(crate) text_scale_factor: f32,
+    pub(crate) accessibility_display: AccessibilityDisplay,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
     pub(crate) menus: Vec<OwnedMenu>,
@@ -115,6 +118,32 @@ pub(crate) struct LinuxCommon {
     /// X11 uses this to handle events that a runnable's requests read into xcb's queue, where
     /// they would not wake the event loop.
     pub(crate) after_runnable: Option<Rc<dyn Fn()>>,
+}
+
+/// Applies a change to the desktop's accessibility preferences, and tells the
+/// app when they changed. The app's callback runs without `common` borrowed,
+/// since it reads the preferences back.
+#[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
+pub(crate) fn update_accessibility_display(
+    common: &RefCell<LinuxCommon>,
+    update: impl FnOnce(&mut AccessibilityDisplay),
+) {
+    let callback = {
+        let mut common = common.borrow_mut();
+        let previous = common.accessibility_display;
+        update(&mut common.accessibility_display);
+        if common.accessibility_display == previous {
+            return;
+        }
+        common.callbacks.accessibility_display_change.take()
+    };
+    if let Some(mut callback) = callback {
+        callback();
+        let mut common = common.borrow_mut();
+        if common.callbacks.accessibility_display_change.is_none() {
+            common.callbacks.accessibility_display_change = Some(callback);
+        }
+    }
 }
 
 impl LinuxCommon {
@@ -147,6 +176,7 @@ impl LinuxCommon {
             auto_hide_scrollbars: false,
             button_layout: WindowButtonLayout::linux_default(),
             text_scale_factor: 1.0,
+            accessibility_display: AccessibilityDisplay::default(),
             callbacks,
             signal,
             menus: Vec::new(),
@@ -1163,6 +1193,14 @@ impl Platform for LinuxPlatform {
 
     fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| common.callbacks.text_scale_factor_change = Some(callback));
+    }
+
+    fn accessibility_display(&self) -> AccessibilityDisplay {
+        self.with_common(|common| common.accessibility_display)
+    }
+
+    fn on_accessibility_display_change(&self, callback: Box<dyn FnMut()>) {
+        self.with_common(|common| common.callbacks.accessibility_display_change = Some(callback));
     }
 
     fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {

@@ -91,7 +91,7 @@ use crate::linux::{
     DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
     capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, read_fd_with_timeout, reveal_path_internal,
+    open_uri_internal, read_fd_with_timeout, reveal_path_internal, update_accessibility_display,
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
@@ -1214,6 +1214,22 @@ impl WaylandConnection {
                                     common.callbacks.text_scale_factor_change = Some(callback);
                                 }
                             }
+                        }
+                    }
+                    XDPEvent::IncreaseContrast(increase) => {
+                        if let Some(client) = client.0.upgrade() {
+                            let common = client.borrow().common.clone();
+                            update_accessibility_display(&common, |display| {
+                                display.increase_contrast = increase
+                            });
+                        }
+                    }
+                    XDPEvent::ReduceMotion(reduce) => {
+                        if let Some(client) = client.0.upgrade() {
+                            let common = client.borrow().common.clone();
+                            update_accessibility_display(&common, |display| {
+                                display.reduce_motion = reduce
+                            });
                         }
                     }
                 }
