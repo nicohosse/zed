@@ -1,7 +1,7 @@
 use crate::{
-    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem,
-    CursorStyle, DevicePixels, DummyKeyboardMapper, ForegroundExecutor, Keymap, OwnedMenu,
-    Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
+    AccessibilityDisplay, ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor,
+    ClipboardItem, CursorStyle, DevicePixels, DummyKeyboardMapper, ForegroundExecutor, Keymap,
+    OwnedMenu, Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTextSystem, PromptButton, ScreenCaptureFrame,
     ScreenCaptureSource, ScreenCaptureStream, SharedString, SourceMetadata, SystemNotification,
     SystemNotificationResponse, Task, TestDisplay, TestWindow, ThermalState, WindowAppearance,
@@ -51,6 +51,8 @@ pub(crate) struct TestPlatform {
     idle_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
+    accessibility_display: Cell<AccessibilityDisplay>,
+    accessibility_display_change: RefCell<Option<Box<dyn FnMut()>>>,
     headless_renderer_factory:
         Option<Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
     weak: Weak<Self>,
@@ -258,6 +260,8 @@ impl TestPlatform {
             idle_sleep_prevention_count: Arc::new(AtomicUsize::new(0)),
             idle_sleep_prevention_delay: Cell::new(Duration::ZERO),
             idle_sleep_prevention_fails: Cell::new(false),
+            accessibility_display: Cell::default(),
+            accessibility_display_change: RefCell::default(),
             weak: weak.clone(),
             opened_url: Default::default(),
             system_notifications: Default::default(),
@@ -424,6 +428,20 @@ impl TestPlatform {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn simulate_accessibility_display(&self, display: AccessibilityDisplay) {
+        if self.accessibility_display.replace(display) == display {
+            return;
+        }
+        let callback = self.accessibility_display_change.borrow_mut().take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.accessibility_display_change
+                .borrow_mut()
+                .get_or_insert(callback);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_idle_sleep_prevention_fails(&self, fails: bool) {
         self.idle_sleep_prevention_fails.set(fails);
     }
@@ -496,6 +514,14 @@ impl Platform for TestPlatform {
     fn on_keyboard_layout_change(&self, _: Box<dyn FnMut()>) {}
 
     fn on_thermal_state_change(&self, _: Box<dyn FnMut()>) {}
+
+    fn accessibility_display(&self) -> AccessibilityDisplay {
+        self.accessibility_display.get()
+    }
+
+    fn on_accessibility_display_change(&self, callback: Box<dyn FnMut()>) {
+        *self.accessibility_display_change.borrow_mut() = Some(callback);
+    }
 
     fn thermal_state(&self) -> ThermalState {
         ThermalState::Nominal

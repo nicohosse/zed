@@ -390,6 +390,26 @@ bitflags::bitflags! {
 
 pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
 
+/// The system's accessibility preferences for what an app shows.
+///
+/// Apps read these with [`App::accessibility_display`](crate::App::accessibility_display)
+/// and follow changes with
+/// [`App::on_accessibility_display_change`](crate::App::on_accessibility_display_change).
+/// GPUI doesn't apply them itself: an app decides, for example, how much more
+/// opaque its glass becomes when transparency is reduced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccessibilityDisplay {
+    /// Whether motion, such as animated transitions and parallax, should be
+    /// reduced or replaced with fades.
+    pub reduce_motion: bool,
+    /// Whether translucent surfaces, such as glass, should become opaque
+    /// enough that what lies beneath them doesn't show through.
+    pub reduce_transparency: bool,
+    /// Whether colors should contrast more strongly, and edges be drawn
+    /// more clearly.
+    pub increase_contrast: bool,
+}
+
 #[expect(missing_docs)]
 pub trait Platform: 'static {
     /// Returns the host OS and application target reported by this backend.
@@ -477,6 +497,13 @@ pub trait Platform: 'static {
     }
 
     fn on_text_scale_factor_change(&self, _callback: Box<dyn FnMut()>) {}
+
+    /// Returns the system's accessibility preferences for what is shown.
+    fn accessibility_display(&self) -> AccessibilityDisplay {
+        AccessibilityDisplay::default()
+    }
+
+    fn on_accessibility_display_change(&self, _callback: Box<dyn FnMut()>) {}
 
     fn open_url(&self, url: &str);
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>);

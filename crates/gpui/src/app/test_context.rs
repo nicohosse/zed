@@ -1,13 +1,13 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
-    BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    DrawPhase, Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global,
-    InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
-    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
-    TestPlatform, TestScreenCaptureSource, TestWindow, TextSystem, VisualContext, Window,
-    WindowBounds, WindowHandle, WindowOptions, WindowVisibility, app::GpuiMode,
-    window::ElementArenaScope,
+    AccessibilityDisplay, Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp,
+    AvailableSpace, BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem,
+    Decorations, DisplayId, DrawPhase, Drawable, Element, Empty, EntityId, EventEmitter,
+    ForegroundExecutor, Global, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
+    PlatformTextSystem, Point, Render, Result, SharedString, Size, SystemNotification,
+    SystemNotificationResponse, Task, TestDispatcher, TestPlatform, TestScreenCaptureSource,
+    TestWindow, TextSystem, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions,
+    WindowVisibility, app::GpuiMode, window::ElementArenaScope,
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -240,6 +240,12 @@ impl TestAppContext {
     /// Sets the delay for subsequent idle sleep prevention acquisitions.
     pub fn set_idle_sleep_prevention_delay(&self, delay: Duration) {
         self.test_platform.set_idle_sleep_prevention_delay(delay);
+    }
+
+    /// Changes the system's accessibility preferences for what is shown, as
+    /// the user would in the system's settings, and notifies observers.
+    pub fn simulate_accessibility_display(&self, display: AccessibilityDisplay) {
+        self.test_platform.simulate_accessibility_display(display);
     }
 
     /// Makes subsequent idle sleep prevention acquisitions fail or succeed.
@@ -1306,6 +1312,28 @@ mod tests {
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
+
+    #[gpui::test]
+    fn accessibility_display_changes_reach_observers(cx: &mut TestAppContext) {
+        use crate::AccessibilityDisplay;
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            cx.on_accessibility_display_change({
+                let seen = seen.clone();
+                move |cx| seen.borrow_mut().push(cx.accessibility_display())
+            })
+        });
+        let reduced = AccessibilityDisplay {
+            reduce_transparency: true,
+            ..Default::default()
+        };
+        cx.simulate_accessibility_display(reduced);
+        // An unchanged preference notifies no one.
+        cx.simulate_accessibility_display(reduced);
+        assert_eq!(*seen.borrow(), [reduced]);
+        assert_eq!(cx.update(|cx| cx.accessibility_display()), reduced);
+    }
 
     #[gpui::test]
     fn test_mobile_lifecycle_subscriptions(cx: &mut TestAppContext) {
