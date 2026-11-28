@@ -1,10 +1,12 @@
-//! Pixel tests of glass, drawn by the headless renderer.
+//! Pixel tests of glass and meshes, drawn by the headless renderer.
 
 use super::*;
 use gpui::{
-    BorderStyle, ContentMask, Corners, Edges, GlassShape, GlassStyle, Hsla, MAX_GLASS_SHAPES,
-    PaintGlass, PlatformHeadlessRenderer, Quad, point, px,
+    BorderStyle, ContentMask, Corners, Edges, GlassShape, GlassStyle, Hsla, MAX_GLASS_SHAPES, Mesh,
+    MeshLighting, MeshVertex, PaintGlass, PaintMesh, PlatformHeadlessRenderer, Quad, Rgba, point,
+    px,
 };
+use std::sync::Arc;
 
 const WIDTH: i32 = 160;
 const HEIGHT: i32 = 96;
@@ -336,5 +338,135 @@ fn glass_on_a_target_that_cannot_be_read_is_drawn_offscreen() -> anyhow::Result<
     assert!((middle - 0.5).abs() < 0.08, "middle was {middle}");
     assert!(channel(&image, 5, 48, 1) < 0.02);
     assert!(channel(&image, 155, 48, 1) > 0.98);
+    Ok(())
+}
+
+fn triangle(points: [(f32, f32); 3], depth: f32, color: Rgba) -> Mesh {
+    Mesh {
+        vertices: points
+            .iter()
+            .map(|(x, y)| MeshVertex::new(*x, *y, depth, [0., 0., 1.], color))
+            .collect(),
+        indices: vec![0, 1, 2],
+    }
+}
+
+fn mesh(mesh: Mesh, bounds: Bounds<ScaledPixels>) -> PaintMesh {
+    PaintMesh {
+        order: 0,
+        bounds,
+        content_mask: whole_target(),
+        corner_radii: Corners::default(),
+        mesh: Arc::new(mesh),
+        lighting: MeshLighting {
+            direction: [0., 0., 1.],
+            ambient: 0.,
+            diffuse: 1.,
+            specular: 0.,
+            shininess: 1.,
+            rim: 0.,
+        },
+        scale_factor: 1.,
+    }
+}
+
+#[test]
+fn meshes_hide_what_lies_behind_them_by_depth() -> anyhow::Result<()> {
+    let red = Rgba {
+        r: 1.,
+        g: 0.,
+        b: 0.,
+        a: 1.,
+    };
+    let green = Rgba {
+        r: 0.,
+        g: 1.,
+        b: 0.,
+        a: 1.,
+    };
+    // The near triangle comes first, the far one second: depth, not order,
+    // decides what shows.
+    let mut both = triangle([(0., 0.), (80., 0.), (0., 80.)], 0.2, red);
+    let far = triangle([(0., 0.), (80., 0.), (0., 80.)], 0.6, green);
+    both.vertices.extend(far.vertices);
+    both.indices.extend([3, 4, 5]);
+
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(rect(0., 0., 160., 96.), gpui::blue()));
+    scene.insert_primitive(mesh(both, rect(10., 8., 80., 80.)));
+    let image = render(&mut scene)?;
+    assert!(channel(&image, 20, 20, 0) > 0.95 && channel(&image, 20, 20, 1) < 0.05);
+    // Beyond the triangles, the background shows through.
+    assert!(channel(&image, 85, 80, 2) > 0.95);
+    // The diagonal edge is antialiased.
+    let edge = (10..90).any(|x| {
+        let red = channel(&image, x, 50, 0);
+        red > 0.1 && red < 0.9
+    });
+    assert!(edge, "the mesh's edge has no partial coverage");
+    Ok(())
+}
+
+#[test]
+fn meshes_are_lit_from_the_light_direction() -> anyhow::Result<()> {
+    let white = Rgba {
+        r: 1.,
+        g: 1.,
+        b: 1.,
+        a: 1.,
+    };
+    let facing = |normal: [f32; 3]| -> anyhow::Result<f32> {
+        let mut triangle = triangle([(0., 0.), (60., 0.), (0., 60.)], 0.5, white);
+        for vertex in &mut triangle.vertices {
+            *vertex = MeshVertex::new(vertex.position[0], vertex.position[1], 0.5, normal, white);
+        }
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(rect(0., 0., 160., 96.), gpui::black()));
+        scene.insert_primitive(mesh(triangle, rect(0., 0., 60., 60.)));
+        let image = render(&mut scene)?;
+        Ok(channel(&image, 10, 10, 1))
+    };
+    let toward = facing([0., 0., 1.])?;
+    let tilted = facing([1., 0., 1.])?;
+    assert!(toward > tilted, "{toward} <= {tilted}");
+    Ok(())
+}
+
+#[test]
+fn glass_shapes_melt_together_when_close() -> anyhow::Result<()> {
+    let mut style = GlassStyle {
+        tint: gpui::white(),
+        merge: px(24.),
+        ..plain_glass()
+    };
+    style.tint.a = 1.;
+    let mut shapes = [GlassShape::default(); MAX_GLASS_SHAPES];
+    shapes[0] = GlassShape {
+        bounds: rect(20., 30., 50., 36.),
+        corner_radii: Corners::all(ScaledPixels(18.)),
+    };
+    shapes[1] = GlassShape {
+        bounds: rect(78., 30., 50., 36.),
+        corner_radii: Corners::all(ScaledPixels(18.)),
+    };
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(rect(0., 0., 160., 96.), gpui::black()));
+    scene.insert_primitive(PaintGlass {
+        order: 0,
+        bounds: rect(0., 0., 160., 96.),
+        content_mask: whole_target(),
+        shapes,
+        shape_count: 2,
+        style,
+        scale_factor: 1.,
+    });
+    let image = render(&mut scene)?;
+    // The gap between the shapes is bridged at their centre line.
+    assert!(
+        channel(&image, 74, 48, 1) > 0.9,
+        "no bridge between the shapes"
+    );
+    // But not far from it, where the shapes are rounded off.
+    assert!(channel(&image, 74, 31, 1) < 0.1);
     Ok(())
 }
