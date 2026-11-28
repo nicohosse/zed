@@ -20,7 +20,8 @@
 //! The shader is the same on every platform, so glass looks the same on each.
 
 use crate::{
-    Bounds, ContentMask, Corners, DrawOrder, Hsla, Pixels, Point, Rgba, ScaledPixels, point, px,
+    Bounds, ContentMask, Corners, DevicePixels, DrawOrder, Hsla, Pixels, Point, Rgba, ScaledPixels,
+    Size, point, px, size,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -354,4 +355,177 @@ pub struct BackdropSampling {
     /// The largest texture coordinates that hold the backdrop, in the same
     /// order, so that reads past its edge repeat the edge.
     pub limit: [f32; 4],
+}
+
+/// The values the backdrop's downsampling and blur shaders read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct BlurUniforms {
+    /// The size of one texel of the source, in texture coordinates.
+    pub texel_size: [f32; 2],
+    /// The largest texture coordinates of the source that hold the backdrop.
+    pub limit: [f32; 2],
+    /// The axis of a blur pass: (1, 0) or (0, 1).
+    pub direction: [f32; 2],
+    /// The standard deviation, in texels of the source.
+    pub sigma: f32,
+    /// How many taps on each side of the centre.
+    pub radius: f32,
+}
+
+impl BlurUniforms {
+    /// The struct as bytes, for uploading.
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: the struct is `repr(C)` and holds only `f32`s.
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const Self).cast::<u8>(),
+                std::mem::size_of::<Self>(),
+            )
+        }
+    }
+}
+
+/// How a renderer blurs the backdrop for one deviation: it halves the
+/// captured backdrop `level` times, then runs a separable Gaussian of
+/// `sigma` texels at that size.
+///
+/// A Gaussian of more than a few texels needs many taps, so the backdrop is
+/// first reduced until the remaining deviation is small. Downsampling a
+/// Gaussian-blurred image loses nothing visible, and the bilinear upsampling
+/// that follows is smooth because the result is already blurred.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlurPlan {
+    /// How many times the backdrop is halved first.
+    pub level: u32,
+    /// The deviation left to blur at that level, in its texels.
+    pub sigma: f32,
+    /// How many taps on each side of the centre.
+    pub radius: u32,
+}
+
+/// The deviation, in texels, that the separable blur aims for after
+/// halving: small enough for few taps, large enough to hide the halving.
+const BLUR_TARGET_SIGMA: f32 = 2.;
+
+/// The most halvings, which bounds the blur at about 64 times the target.
+pub const MAX_BLUR_LEVEL: u32 = 5;
+
+/// The pyramid level whose difference from the full-size backdrop measures
+/// how busy the backdrop is, which deepens the glass's shadow. Renderers build
+/// the pyramid at least this deep.
+pub const BACKDROP_DETAIL_LEVEL: u32 = 3;
+
+impl BlurPlan {
+    /// Plans the blur of a deviation of `sigma` device pixels.
+    ///
+    /// Each halving applies a 4x4 tent filter, `[1, 3, 3, 1] / 8` along each
+    /// axis, which blurs by a variance of 0.75 texels of the level it reads.
+    /// The remaining deviation accounts for that.
+    pub fn new(sigma: f32) -> Self {
+        let sigma = sigma.max(0.);
+        let mut level = 0;
+        while level < MAX_BLUR_LEVEL && sigma / 2f32.powi(level as i32 + 1) >= BLUR_TARGET_SIGMA {
+            level += 1;
+        }
+        let scale = 2f32.powi(level as i32);
+        let halving = halving_deviation(level);
+        let remaining = (sigma * sigma - halving * halving).max(0.).sqrt() / scale;
+        let radius = (remaining * 3.).ceil() as u32;
+        Self {
+            level,
+            sigma: remaining,
+            radius,
+        }
+    }
+
+    /// The deviation the halvings alone blur by, in device pixels.
+    pub fn halving_deviation(&self) -> f32 {
+        halving_deviation(self.level)
+    }
+
+    /// Whether the plan blurs at all.
+    pub fn blurs(&self) -> bool {
+        self.radius > 0
+    }
+}
+
+/// The deviation, in pixels of the full-size image, of `level` tent-filtered
+/// halvings. Halving `j` reads level `j - 1`, whose texels are `2^(j - 1)`
+/// pixels wide, so the variances `0.75 * 4^(j - 1)` sum to `(4^k - 1) / 4`.
+fn halving_deviation(level: u32) -> f32 {
+    ((4f32.powi(level as i32) - 1.) / 4.).sqrt()
+}
+
+/// Backdrop textures are allocated in multiples of this many pixels, so that
+/// every level of the pyramid is exactly half the size of the one above it.
+pub const PYRAMID_ALIGNMENT: u32 = 1 << MAX_BLUR_LEVEL;
+
+/// The levels of the backdrop pyramid: the full-size backdrop and each
+/// halving.
+pub const PYRAMID_LEVELS: u32 = MAX_BLUR_LEVEL + 1;
+
+/// The area of the target that a glass batch reads, in device pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackdropRegion {
+    /// The left edge.
+    pub x: u32,
+    /// The top edge.
+    pub y: u32,
+    /// The width.
+    pub width: u32,
+    /// The height.
+    pub height: u32,
+}
+
+impl BackdropRegion {
+    /// The area that a batch of glass reads, or `None` if all of it lies
+    /// outside a target of `target_size`.
+    pub fn of(glass: &[PaintGlass], target_size: Size<DevicePixels>) -> Option<Self> {
+        let target_width = target_size.width.0.max(0) as u32;
+        let target_height = target_size.height.0.max(0) as u32;
+        let target = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(
+                ScaledPixels(target_width as f32),
+                ScaledPixels(target_height as f32),
+            ),
+        };
+        let bounds = glass
+            .iter()
+            .map(PaintGlass::backdrop_bounds)
+            .reduce(|union, bounds| union.union(&bounds))?
+            .intersect(&target);
+        let left = bounds.origin.x.0.floor().max(0.) as u32;
+        let top = bounds.origin.y.0.floor().max(0.) as u32;
+        let right =
+            ((bounds.origin.x.0 + bounds.size.width.0).ceil().max(0.) as u32).min(target_width);
+        let bottom =
+            ((bounds.origin.y.0 + bounds.size.height.0).ceil().max(0.) as u32).min(target_height);
+        (right > left && bottom > top).then_some(Self {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+
+    /// The size of the region after `level` halvings, rounded up.
+    pub fn level_size(&self, level: u32) -> (u32, u32) {
+        (
+            self.width.div_ceil(1 << level).max(1),
+            self.height.div_ceil(1 << level).max(1),
+        )
+    }
+
+    /// The region as bounds.
+    pub fn bounds(&self) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(ScaledPixels(self.x as f32), ScaledPixels(self.y as f32)),
+            size: size(
+                ScaledPixels(self.width as f32),
+                ScaledPixels(self.height as f32),
+            ),
+        }
+    }
 }
