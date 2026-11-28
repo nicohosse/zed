@@ -20,8 +20,8 @@
 //! The shader is the same on every platform, so glass looks the same on each.
 
 use crate::{
-    Bounds, ContentMask, Corners, DevicePixels, DrawOrder, Hsla, Pixels, Point, Rgba, ScaledPixels,
-    Size, point, px, size,
+    Bounds, ContentMask, Corners, DevicePixels, DrawOrder, Hsla, Pixels, Point, PrimitiveBatch,
+    Rgba, ScaledPixels, Scene, Size, point, px, size,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -527,5 +527,332 @@ impl BackdropRegion {
                 ScaledPixels(self.height as f32),
             ),
         }
+    }
+}
+
+/// The sizes of the textures a renderer keeps for glass between frames.
+/// A [`GlassFramePlan`] grows them to fit its frame, and the renderer
+/// reallocates whichever differ from what it holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlassTextureSizes {
+    /// The size of the capture texture and of the pyramid's full-size level,
+    /// in multiples of [`PYRAMID_ALIGNMENT`]. The pyramid has
+    /// [`PYRAMID_LEVELS`] levels.
+    pub pyramid: (u32, u32),
+    /// The size of both textures of each blur, by blur index.
+    pub blurs: Vec<(u32, u32)>,
+}
+
+impl GlassTextureSizes {
+    fn fit_pyramid(&mut self, (width, height): (u32, u32)) {
+        // Growing by a margin keeps a window that is being resized from
+        // reallocating on every frame.
+        let grow = |needed: u32, current: u32| {
+            if needed <= current {
+                current
+            } else {
+                needed
+                    .saturating_add(needed / 4)
+                    .next_multiple_of(PYRAMID_ALIGNMENT)
+            }
+        };
+        if width > self.pyramid.0 || height > self.pyramid.1 {
+            self.pyramid = (grow(width, self.pyramid.0), grow(height, self.pyramid.1));
+        }
+    }
+
+    fn fit_blur(&mut self, index: usize, (width, height): (u32, u32)) {
+        if self.blurs.len() <= index {
+            self.blurs.resize(index + 1, (0, 0));
+        }
+        let current = &mut self.blurs[index];
+        if width > current.0 || height > current.1 {
+            *current = (
+                width.max(current.0).saturating_add(width / 4).max(1),
+                height.max(current.1).saturating_add(height / 4).max(1),
+            );
+        }
+    }
+}
+
+/// One separable blur of a glass batch's backdrop.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlassBlurPass {
+    /// The pyramid level the horizontal pass reads.
+    pub level: u32,
+    /// The horizontal pass, which reads the pyramid level and writes the
+    /// blur's first texture.
+    pub horizontal: BlurUniforms,
+    /// The vertical pass, which reads the first texture and writes the
+    /// second, which the glass reads.
+    pub vertical: BlurUniforms,
+}
+
+/// One glass of a batch, ready to draw.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlassDraw {
+    /// The values its shaders read.
+    pub uniforms: GlassUniforms,
+    /// The blur whose second texture it reads as its blurred backdrop, or
+    /// `None` to read the unblurred pyramid instead.
+    pub blur: Option<usize>,
+}
+
+/// How a renderer draws one glass batch:
+///
+/// 1. It copies `region` of the target into the capture texture, at its
+///    origin.
+/// 2. It converts the capture into the pyramid's level 0, in linear light,
+///    then writes each level from the one above with `downsamples[level - 1]`,
+///    always drawing into the top left `region.level_size(level)` texels.
+/// 3. It runs each blur's two passes over `region.level_size(blur.level)`.
+/// 4. It draws each glass over the target, reading its blur's second texture
+///    and the pyramid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlassBatchPlan {
+    /// The area of the target the batch reads.
+    pub region: BackdropRegion,
+    /// The halvings: entry `i` writes level `i + 1` from level `i`.
+    pub downsamples: Vec<BlurUniforms>,
+    /// The blurs, by index.
+    pub blurs: Vec<GlassBlurPass>,
+    /// The glass, in drawing order.
+    pub draws: Vec<GlassDraw>,
+}
+
+/// The glass of one frame, planned for the textures it needs. Every renderer
+/// draws glass from this plan, so they agree on every texel the shaders read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GlassFramePlan {
+    /// The texture sizes the plan's uniforms assume.
+    pub sizes: GlassTextureSizes,
+    /// One entry per glass batch of the scene, in drawing order; `None` where
+    /// all of a batch's glass lies outside the target.
+    pub batches: Vec<Option<GlassBatchPlan>>,
+}
+
+impl GlassFramePlan {
+    /// Plans the scene's glass for a target of `target_size`, growing the
+    /// textures a renderer holds, `allocated`, where the frame needs more.
+    pub fn new(
+        scene: &Scene,
+        target_size: Size<DevicePixels>,
+        allocated: &GlassTextureSizes,
+    ) -> Self {
+        struct Layout<'a> {
+            glass: &'a [PaintGlass],
+            region: BackdropRegion,
+            plans: Vec<BlurPlan>,
+            glass_plans: Vec<Option<usize>>,
+        }
+
+        // Textures are sized for the whole frame before any uniform is
+        // written, since every batch reads them at the final size.
+        let mut sizes = allocated.clone();
+        let mut layouts = Vec::new();
+        for batch in scene.batches() {
+            let PrimitiveBatch::Glass(range) = batch else {
+                continue;
+            };
+            let glass = &scene.glass[range];
+            let Some(region) = BackdropRegion::of(glass, target_size) else {
+                layouts.push(None);
+                continue;
+            };
+            let mut plans: Vec<BlurPlan> = Vec::new();
+            let glass_plans = glass
+                .iter()
+                .map(|glass| {
+                    let plan = BlurPlan::new(glass.blur_sigma());
+                    plan.blurs().then(|| {
+                        plans
+                            .iter()
+                            .position(|known| *known == plan)
+                            .unwrap_or_else(|| {
+                                plans.push(plan);
+                                plans.len() - 1
+                            })
+                    })
+                })
+                .collect();
+            sizes.fit_pyramid((region.width, region.height));
+            for (index, plan) in plans.iter().enumerate() {
+                sizes.fit_blur(index, region.level_size(plan.level));
+            }
+            layouts.push(Some(Layout {
+                glass,
+                region,
+                plans,
+                glass_plans,
+            }));
+        }
+
+        let (pyramid_width, pyramid_height) = sizes.pyramid;
+        let level_texel = |level: u32| {
+            (
+                1. / (pyramid_width >> level).max(1) as f32,
+                1. / (pyramid_height >> level).max(1) as f32,
+            )
+        };
+        let batches = layouts
+            .into_iter()
+            .map(|layout| {
+                let layout = layout?;
+                let region = layout.region;
+                let deepest = layout
+                    .plans
+                    .iter()
+                    .map(|plan| plan.level)
+                    .max()
+                    .unwrap_or(0);
+                let levels = deepest.clamp(BACKDROP_DETAIL_LEVEL, MAX_BLUR_LEVEL);
+                let downsamples = (1..=levels)
+                    .map(|level| {
+                        let (texel_x, texel_y) = level_texel(level - 1);
+                        let (used_width, used_height) = region.level_size(level - 1);
+                        BlurUniforms {
+                            texel_size: [texel_x, texel_y],
+                            limit: [
+                                (used_width as f32 - 0.5) * texel_x,
+                                (used_height as f32 - 0.5) * texel_y,
+                            ],
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+
+                let blurs = layout
+                    .plans
+                    .iter()
+                    .zip(&sizes.blurs)
+                    .map(|(plan, &(blur_width, blur_height))| {
+                        let (used_width, used_height) = region.level_size(plan.level);
+                        let (texel_x, texel_y) = level_texel(plan.level);
+                        let horizontal = BlurUniforms {
+                            texel_size: [texel_x, texel_y],
+                            limit: [
+                                (used_width as f32 - 0.5) * texel_x,
+                                (used_height as f32 - 0.5) * texel_y,
+                            ],
+                            direction: [1., 0.],
+                            sigma: plan.sigma,
+                            radius: plan.radius as f32,
+                        };
+                        let (blur_width, blur_height) = (blur_width as f32, blur_height as f32);
+                        let vertical = BlurUniforms {
+                            texel_size: [1. / blur_width, 1. / blur_height],
+                            limit: [
+                                (used_width as f32 - 0.5) / blur_width,
+                                (used_height as f32 - 0.5) / blur_height,
+                            ],
+                            direction: [0., 1.],
+                            ..horizontal
+                        };
+                        GlassBlurPass {
+                            level: plan.level,
+                            horizontal,
+                            vertical,
+                        }
+                    })
+                    .collect();
+
+                let pyramid_scale = [1. / pyramid_width as f32, 1. / pyramid_height as f32];
+                let pyramid_limit = [
+                    (region.width as f32 - 0.5) / pyramid_width as f32,
+                    (region.height as f32 - 0.5) / pyramid_height as f32,
+                ];
+                let draws = layout
+                    .glass
+                    .iter()
+                    .zip(layout.glass_plans)
+                    .map(|(glass, blur)| {
+                        let (blur_scale, blur_limit) = match blur {
+                            Some(index) => {
+                                let level = layout.plans[index].level;
+                                let (blur_width, blur_height) = sizes.blurs[index];
+                                let (used_width, used_height) = region.level_size(level);
+                                let step = (1u32 << level) as f32;
+                                (
+                                    [
+                                        1. / (step * blur_width as f32),
+                                        1. / (step * blur_height as f32),
+                                    ],
+                                    [
+                                        (used_width as f32 - 0.5) / blur_width as f32,
+                                        (used_height as f32 - 0.5) / blur_height as f32,
+                                    ],
+                                )
+                            }
+                            None => (pyramid_scale, pyramid_limit),
+                        };
+                        let sampling = BackdropSampling {
+                            scale: [
+                                blur_scale[0],
+                                blur_scale[1],
+                                pyramid_scale[0],
+                                pyramid_scale[1],
+                            ],
+                            limit: [
+                                blur_limit[0],
+                                blur_limit[1],
+                                pyramid_limit[0],
+                                pyramid_limit[1],
+                            ],
+                        };
+                        GlassDraw {
+                            uniforms: glass.uniforms(region.bounds(), sampling),
+                            blur,
+                        }
+                    })
+                    .collect();
+
+                Some(GlassBatchPlan {
+                    region,
+                    downsamples,
+                    blurs,
+                    draws,
+                })
+            })
+            .collect();
+
+        Self { sizes, batches }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blur_plans_keep_taps_few_and_deviation_whole() {
+        for sigma in [0.5_f32, 2., 4., 8., 12., 24., 40., 80.] {
+            let plan = BlurPlan::new(sigma);
+            assert!(plan.radius <= 13, "{sigma}: {plan:?}");
+            let scale = 2f32.powi(plan.level as i32);
+            let halving = halving_deviation(plan.level);
+            let total = ((plan.sigma * scale).powi(2) + halving.powi(2)).sqrt();
+            assert!(
+                (total - sigma).abs() < 0.01,
+                "{sigma}: {plan:?} gives {total}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_blur_plans_nothing() {
+        assert!(!BlurPlan::new(0.).blurs());
+    }
+
+    #[test]
+    fn uniforms_have_no_padding() {
+        assert_eq!(std::mem::size_of::<GlassUniforms>(), (15 * 4 + 32) * 4);
+        assert_eq!(std::mem::size_of::<BlurUniforms>(), 32);
+    }
+
+    #[test]
+    fn reach_covers_blur_and_refraction() {
+        let style = GlassStyle::default();
+        assert!(style.reach() > style.blur * 3.);
+        assert!(style.reach() > style.refraction);
     }
 }

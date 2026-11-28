@@ -1486,7 +1486,7 @@ impl From<PaintedPath> for Primitive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{point, size};
+    use crate::{DevicePixels, point, size};
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -1639,6 +1639,38 @@ mod tests {
             steps.as_slice(),
             [FrameStep::Draw { batches, .. }, FrameStep::Glass(0)] if batches.is_empty()
         ));
+    }
+
+    #[test]
+    fn glass_plans_size_textures_for_the_whole_frame_before_writing_uniforms() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(glass(0.));
+        // Overlapping glass that reads a larger backdrop, in a later batch.
+        let mut large = glass(5.);
+        large.bounds.size = size(ScaledPixels(300.), ScaledPixels(200.));
+        large.shapes[0].bounds = large.bounds;
+        large.content_mask.bounds = large.bounds.dilate(ScaledPixels(100.));
+        scene.insert_primitive(large);
+        scene.finish();
+
+        let target = size(DevicePixels(1000), DevicePixels(1000));
+        let plan = crate::GlassFramePlan::new(&scene, target, &crate::GlassTextureSizes::default());
+        assert_eq!(plan.batches.len(), 2);
+        let (width, height) = plan.sizes.pyramid;
+        assert_eq!(width % crate::PYRAMID_ALIGNMENT, 0);
+        assert_eq!(height % crate::PYRAMID_ALIGNMENT, 0);
+        for batch in plan.batches.iter().flatten() {
+            assert!(batch.region.width <= width && batch.region.height <= height);
+            let first = &batch.downsamples[0];
+            assert_eq!(first.texel_size, [1. / width as f32, 1. / height as f32]);
+            for draw in &batch.draws {
+                assert_eq!(draw.uniforms.backdrop_scale[2], 1. / width as f32);
+            }
+        }
+
+        // A second frame that fits keeps the textures.
+        let again = crate::GlassFramePlan::new(&scene, target, &plan.sizes);
+        assert_eq!(again.sizes, plan.sizes);
     }
 
     #[test]
