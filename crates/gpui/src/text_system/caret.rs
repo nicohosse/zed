@@ -7,6 +7,8 @@
 //! An [`Affinity`] says which one a caret takes, as Parley's cursor and the
 //! platform text views do.
 
+use std::ops::Range;
+
 use smallvec::SmallVec;
 
 use crate::{LineLayout, Pixels, px};
@@ -139,6 +141,33 @@ impl LineLayout {
         } else {
             (cluster.end, Affinity::Upstream)
         }
+    }
+
+    /// The spans of the line, left to right, that show the text of byte
+    /// `range`: one span in text of one direction, and as many as the range
+    /// breaks into where directions mix, since logically adjacent text is
+    /// not always adjacent on screen. Touching spans join.
+    pub fn spans_for_range(&self, range: Range<usize>) -> SmallVec<[Range<Pixels>; 2]> {
+        let mut spans: SmallVec<[Range<Pixels>; 2]> = SmallVec::new();
+        if range.is_empty() {
+            return spans;
+        }
+
+        for cluster in self.clusters() {
+            let start = range.start.max(cluster.start);
+            let end = range.end.min(cluster.end);
+            if start >= end {
+                continue;
+            }
+
+            let (one, other) = (cluster.x_at(start), cluster.x_at(end));
+            let span = one.min(other)..one.max(other);
+            match spans.last_mut() {
+                Some(last) if last.end >= span.start => last.end = last.end.max(span.end),
+                _ => spans.push(span),
+            }
+        }
+        spans
     }
 
     /// The byte index of the cluster under `x`, if `x` falls on one.

@@ -124,3 +124,20 @@ fn an_empty_line_puts_its_caret_at_the_start() {
     assert_eq!(empty.caret_x(0, Affinity::Upstream), px(0.));
     assert_eq!(empty.caret_for_x(px(12.)), (0, Affinity::Downstream));
 }
+
+#[test]
+fn a_range_across_directions_shows_as_separate_spans() {
+    let mixed = mixed();
+
+    // "b" and the first right-to-left letter: "b" at 10..20 and that
+    // letter, the right one of the pair, at 30..40.
+    let spans: Vec<_> = mixed.spans_for_range(1..4).into_iter().collect();
+    assert_eq!(spans, [px(10.)..px(20.), px(30.)..px(40.)]);
+}
+
+#[test]
+fn a_range_in_one_direction_shows_as_one_span() {
+    let spans: Vec<_> = hebrew().spans_for_range(0..4).into_iter().collect();
+    assert_eq!(spans, [px(10.)..px(30.)]);
+    assert!(latin().spans_for_range(1..1).is_empty());
+}
