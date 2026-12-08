@@ -360,6 +360,14 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         blurred_backdrop(position + displacement).g,
         blurred_backdrop(position + displacement * (1.0 - dispersion)).b,
     );
+    // How busy the backdrop is, from 0 over plain content to 1 over
+    // detail: measured between two coarse levels, so it changes smoothly
+    // across a passage rather than glyph by glyph.
+    let busy = smoothstep(
+        BUSY_DETAIL.x,
+        BUSY_DETAIL.y,
+        length(backdrop_level(position, BUSY_LEVELS.x) - backdrop_level(position, BUSY_LEVELS.y)),
+    );
     // The blur adapts to what lies beneath: plain content shows through
     // clear, and only busy content, whose detail would show through text,
     // takes the full blur.
@@ -370,15 +378,13 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
             backdrop_level(position + displacement, 0.0).g,
             backdrop_level(position + displacement * (1.0 - dispersion), 0.0).b,
         );
-        let busy = smoothstep(
-            BUSY_DETAIL.x,
-            BUSY_DETAIL.y,
-            // Measured between two coarse levels, so the blur changes
-            // smoothly across a passage rather than glyph by glyph.
-            length(backdrop_level(position, BUSY_LEVELS.x) - backdrop_level(position, BUSY_LEVELS.y)),
-        );
         body = mix(sharp, body, mix(1.0, busy, blur_adaptivity));
     }
+    // Over a flat backdrop the glass has nothing to bend, so it would
+    // vanish into the ground: there its tint thickens to at least the flat
+    // tint and its rim brightens by the flat rim, and over detail both are
+    // as given.
+    let flat = 1.0 - busy;
     if (materialize < 1.0) {
         body = mix(backdrop_level(position, 0.0), body, materialize);
     }
@@ -397,7 +403,7 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     // pixel, so the tint is even across a passage and never outlines what
     // lies beneath it.
     let broad = backdrop_level(position, BACKDROP_DETAIL_LEVEL);
-    let tint_alpha = legible_alpha(broad, toned_tint, glass.tint.a, glass.state.w);
+    let tint_alpha = legible_alpha(broad, toned_tint, max(glass.tint.a, glass.motion.z * flat), glass.state.w);
     body = mix(body, toned_tint, tint_alpha * materialize);
 
     // Light: the rim facing away from the light is shaded, the Fresnel
@@ -406,7 +412,7 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let facing = dot(normal, glass.light.xy);
     let toward = saturate(facing);
     let away = saturate(-facing);
-    let rim_strength = glass.rim.a * materialize;
+    let rim_strength = glass.rim.a * (1.0 + glass.motion.w * flat) * materialize;
     let shade = glass.light.w * materialize * rim_side * rim_side * pow(away, 1.5);
     body *= 1.0 - shade;
     // Schlick's Fresnel term without its constant 4%, which a directional

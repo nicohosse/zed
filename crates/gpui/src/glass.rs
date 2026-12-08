@@ -99,6 +99,15 @@ pub struct GlassStyle {
     /// restore it, so glass can stay clear over plain content and still
     /// hold its text over bright or busy content.
     pub legibility: Option<GlassLegibility>,
+    /// The least tint strength over a flat backdrop, from 0 to 1. Glass
+    /// shows by bending what lies beneath it, so over a plain ground it
+    /// would vanish; there its tint thickens to at least this, and over
+    /// detail it keeps the tint's own alpha. 0 leaves the tint as it is.
+    pub flat_tint: f32,
+    /// How much brighter the rim is over a flat backdrop, as a share of its
+    /// strength: 0.5 is half again as bright. Over detail the rim keeps its
+    /// own strength. 0 leaves it as it is.
+    pub flat_rim: f32,
 }
 
 /// Text that glass keeps legible over any backdrop.
@@ -189,6 +198,8 @@ impl Default for GlassStyle {
             materialize: 1.,
             parallax: Point::default(),
             legibility: None,
+            flat_tint: 0.,
+            flat_rim: 0.,
         }
     }
 }
@@ -339,7 +350,12 @@ impl PaintGlass {
                     .legibility
                     .map_or(0., |legibility| legibility.luminance_bound()),
             ],
-            motion: [device(style.parallax.x), device(style.parallax.y), 0., 0.],
+            motion: [
+                device(style.parallax.x),
+                device(style.parallax.y),
+                style.flat_tint.clamp(0., 1.),
+                style.flat_rim.max(0.),
+            ],
             shapes,
         }
     }
@@ -397,7 +413,7 @@ pub struct GlassUniforms {
     /// The materialization, the tone range, the shape count and the
     /// luminance bound of [`GlassLegibility::luminance_bound`].
     pub state: [f32; 4],
-    /// The parallax, and two unused values.
+    /// The parallax, the flat tint and the flat rim.
     pub motion: [f32; 4],
     /// Each shape's origin, size and corner radii.
     pub shapes: [[f32; 8]; MAX_GLASS_SHAPES],

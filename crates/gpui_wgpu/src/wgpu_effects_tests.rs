@@ -630,3 +630,74 @@ fn glass_shapes_melt_together_when_close() -> anyhow::Result<()> {
     assert!(channel(&image, 74, 31, 1) < 0.1);
     Ok(())
 }
+
+/// Plain black on the left and fine black and white stripes on the right,
+/// under one glass layer drawn in `style`.
+fn over_plain_and_busy(style: GlassStyle) -> anyhow::Result<image::RgbaImage> {
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(rect(0., 0., 80., 96.), gpui::black()));
+    for stripe in 0..20 {
+        let color = if stripe % 2 == 0 {
+            gpui::black()
+        } else {
+            gpui::white()
+        };
+        scene.insert_primitive(quad(rect(80. + stripe as f32 * 4., 0., 4., 96.), color));
+    }
+    scene.insert_primitive(glass(rect(8., 16., 144., 64.), 16., style));
+    render(&mut scene)
+}
+
+/// The mean of `channel` over the eight pixels from `x` along row `y`,
+/// which spans a black and a white stripe.
+fn mean(image: &image::RgbaImage, x: u32, y: u32, channel_index: usize) -> f32 {
+    (x..x + 8)
+        .map(|at| channel(image, at, y, channel_index))
+        .sum::<f32>()
+        / 8.
+}
+
+#[test]
+fn glass_thickens_its_tint_over_a_flat_backdrop_only() -> anyhow::Result<()> {
+    let thin = GlassStyle {
+        tint: gpui::blue().opacity(0.1),
+        ..plain_glass()
+    };
+    let plain = over_plain_and_busy(thin)?;
+    let floored = over_plain_and_busy(GlassStyle {
+        flat_tint: 0.6,
+        ..thin
+    })?;
+
+    // Over plain black the tint thickens to the flat tint.
+    let (before, after) = (channel(&plain, 40, 48, 2), channel(&floored, 40, 48, 2));
+    assert!(after > before + 0.2, "{after} <= {before} + 0.2");
+    // Over the stripes it keeps its own.
+    let (before, after) = (mean(&plain, 120, 48, 2), mean(&floored, 120, 48, 2));
+    assert!((after - before).abs() < 0.03, "{after} != {before}");
+    Ok(())
+}
+
+#[test]
+fn glass_brightens_its_rim_over_a_flat_backdrop_only() -> anyhow::Result<()> {
+    let lit = GlassStyle {
+        rim: gpui::white().opacity(0.3),
+        rim_width: px(1.5),
+        specular: 1.,
+        light_angle: 315.,
+        ..plain_glass()
+    };
+    let plain = over_plain_and_busy(lit)?;
+    let brightened = over_plain_and_busy(GlassStyle {
+        flat_rim: 1.,
+        ..lit
+    })?;
+
+    // On the top edge over plain black the rim is brighter.
+    let (before, after) = (channel(&plain, 40, 16, 1), channel(&brightened, 40, 16, 1));
+    assert!(after > before + 0.03, "{after} <= {before} + 0.03");
+    // Over the stripes it keeps its strength.
+    let (before, after) = (mean(&plain, 120, 16, 1), mean(&brightened, 120, 16, 1));
+    assert!((after - before).abs() < 0.03, "{after} != {before}");
+    Ok(())
+}
