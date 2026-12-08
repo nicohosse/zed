@@ -1539,7 +1539,7 @@ impl WgpuRendererCore {
                     self.draw_instances(
                         &instance_bindings.quads,
                         &self.resources().pipelines.opaque_quads,
-                        instance_range(quads.clone()),
+                        opaque_instances(quads.clone(), scene.quads.len()),
                         &mut pass,
                     );
                     for batch in batches {
@@ -2681,6 +2681,13 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
 
+/// The instances that draw `quads` of a scene's `count` in the opaque quad
+/// pipeline, whose shader counts instances back from the last quad, so it
+/// draws front to back: instance `i` draws quad `count - 1 - i`.
+fn opaque_instances(quads: Range<usize>, count: usize) -> Range<u32> {
+    instance_range(count - quads.end..count - quads.start)
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn create_surface(
     instance: &wgpu::Instance,
@@ -2744,6 +2751,16 @@ mod tests {
     };
     #[cfg(target_os = "linux")]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn a_frame_step_draws_its_own_quads_ahead_counting_back_from_the_last() {
+        // Of ten quads, the step before a glass holds the first four and the
+        // step after it the rest; the shader draws instance `i` as quad
+        // `9 - i`, so the first step's quads are the last four instances.
+        assert_eq!(opaque_instances(0..4, 10), 6..10);
+        assert_eq!(opaque_instances(4..10, 10), 0..6);
+        assert_eq!(opaque_instances(4..4, 10), 6..6);
+    }
 
     #[cfg(target_os = "linux")]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
