@@ -141,3 +141,35 @@ fn a_range_in_one_direction_shows_as_one_span() {
     assert_eq!(spans, [px(10.)..px(30.)]);
     assert!(latin().spans_for_range(1..1).is_empty());
 }
+
+/// The x of each caret the arrow keys reach from `start`, moving one way
+/// until the line's edge.
+fn walk(layout: &LineLayout, start: (usize, Affinity), rightward: bool) -> Vec<f32> {
+    let mut at = start;
+    let mut xs = Vec::new();
+    while let Some(next) = layout.caret_beside(at.0, at.1, rightward) {
+        xs.push(f32::from(layout.caret_x(next.0, next.1)));
+        at = next;
+    }
+    xs
+}
+
+#[test]
+fn the_arrow_keys_cross_mixed_text_one_letter_at_a_time_in_screen_order() {
+    let layout = mixed();
+    let right = walk(&layout, (0, Affinity::Downstream), true);
+    assert_eq!(right, [10., 20., 30., 40., 50.]);
+
+    let left = walk(&layout, (7, Affinity::Upstream), false);
+    assert_eq!(left, [40., 30., 20., 10., 0.]);
+}
+
+#[test]
+fn the_right_arrow_moves_back_through_right_to_left_text() {
+    let layout = hebrew();
+    assert_eq!(
+        layout.caret_beside(6, Affinity::Upstream, true),
+        Some((4, Affinity::Downstream))
+    );
+    assert_eq!(layout.caret_beside(0, Affinity::Downstream, true), None);
+}

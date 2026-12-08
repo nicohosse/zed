@@ -54,6 +54,43 @@ impl Cluster {
             self.left + width * share
         }
     }
+
+    /// The caret at its right edge.
+    const fn right_edge(&self) -> (usize, Affinity) {
+        if self.is_rtl {
+            (self.start, Affinity::Downstream)
+        } else {
+            (self.end, Affinity::Upstream)
+        }
+    }
+
+    /// The caret at its left edge.
+    const fn left_edge(&self) -> (usize, Affinity) {
+        if self.is_rtl {
+            (self.end, Affinity::Upstream)
+        } else {
+            (self.start, Affinity::Downstream)
+        }
+    }
+}
+
+/// The position in `clusters` of the cluster a caret at byte `index` sits
+/// against: the one `affinity` names at a cluster boundary, otherwise the
+/// one the index falls inside.
+fn against(clusters: &[Cluster], index: usize, affinity: Affinity) -> Option<usize> {
+    let starting = || clusters.iter().position(|cluster| cluster.start == index);
+    let ending = || clusters.iter().position(|cluster| cluster.end == index);
+
+    let boundary = match affinity {
+        Affinity::Downstream => starting().or_else(ending),
+        Affinity::Upstream => ending().or_else(starting),
+    };
+
+    boundary.or_else(|| {
+        clusters
+            .iter()
+            .position(|cluster| cluster.start < index && index < cluster.end)
+    })
 }
 
 impl LineLayout {
@@ -97,25 +134,41 @@ impl LineLayout {
     /// such as a ligature, spreads across it.
     pub fn caret_x(&self, index: usize, affinity: Affinity) -> Pixels {
         let clusters = self.clusters();
-        let starting = || clusters.iter().find(|cluster| cluster.start == index);
-        let ending = || clusters.iter().find(|cluster| cluster.end == index);
+        against(&clusters, index, affinity).map_or_else(
+            || if index == 0 { px(0.) } else { self.width },
+            |at| clusters[at].x_at(index),
+        )
+    }
 
-        let against = match affinity {
-            Affinity::Downstream => starting().or_else(ending),
-            Affinity::Upstream => ending().or_else(starting),
-        };
+    /// The caret one cluster to the right of the caret at byte `index`, or
+    /// to its left, moving by what the screen shows rather than by the
+    /// order of the text, as the arrow keys do on most platforms. Text of
+    /// either direction moves the same way under the keys. `None` at the
+    /// line's edge.
+    pub fn caret_beside(
+        &self,
+        index: usize,
+        affinity: Affinity,
+        rightward: bool,
+    ) -> Option<(usize, Affinity)> {
+        let clusters = self.clusters();
+        let at = against(&clusters, index, affinity)?;
+        let cluster = &clusters[at];
+        let x = cluster.x_at(index);
 
-        if let Some(cluster) = against {
-            return cluster.x_at(index);
+        if rightward {
+            if x < cluster.right {
+                return Some(cluster.right_edge());
+            }
+            clusters.get(at + 1).map(Cluster::right_edge)
+        } else {
+            if x > cluster.left {
+                return Some(cluster.left_edge());
+            }
+            at.checked_sub(1)
+                .and_then(|before| clusters.get(before))
+                .map(Cluster::left_edge)
         }
-
-        clusters
-            .iter()
-            .find(|cluster| cluster.start < index && index < cluster.end)
-            .map_or_else(
-                || if index == 0 { px(0.) } else { self.width },
-                |cluster| cluster.x_at(index),
-            )
     }
 
     /// The caret position nearest `x`: the byte index of the cluster
