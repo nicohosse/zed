@@ -360,6 +360,23 @@ impl<'a> A11ySubtreeBuilder<'a> {
         pushed
     }
 
+    /// Report the synthetic child `id`, pushed before, as the focused node
+    /// while this element or one of its ancestors holds the focus: the
+    /// active descendant pattern, for an element that draws its own items,
+    /// such as a canvas of nodes, and keeps the focus itself. The claim is
+    /// ignored while the focus is elsewhere, so an element may make it every
+    /// frame.
+    ///
+    /// See [`InteractiveElement::aria_active_descendant`] for the same claim
+    /// from a real element.
+    ///
+    /// [`InteractiveElement::aria_active_descendant`]: crate::InteractiveElement::aria_active_descendant
+    pub fn set_active_descendant(&mut self, id: NodeId) {
+        if self.nodes.has_node(id) && self.nodes.focus_is_on_current_path() {
+            self.nodes.set_active_descendant(id);
+        }
+    }
+
     /// A mutable reference to the parent node.
     pub fn parent_node(&mut self) -> &mut accesskit::Node {
         self.nodes
@@ -497,6 +514,13 @@ impl A11yNodeBuilder {
     /// Returns whether `id` is the node currently reported as focused.
     pub(crate) fn node_is_focused(&self, id: NodeId) -> bool {
         self.focus == Some(id)
+    }
+
+    /// Whether the focused node is the current node or one of its
+    /// ancestors.
+    pub(crate) fn focus_is_on_current_path(&self) -> bool {
+        self.focus
+            .is_some_and(|focus| self.ids_stack.contains(&focus))
     }
 
     pub(crate) fn focus_is_ancestor_of_current(&self) -> bool {
@@ -637,7 +661,7 @@ impl A11yNodeBuilder {
 mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
-    use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
+    use super::{A11y, A11yNodeBuilder, A11ySubtreeBuilder, ROOT_NODE_ID};
     use crate::FocusId;
     use accesskit::{NodeId, Role};
     use std::sync::{Arc, atomic::AtomicBool};
@@ -669,6 +693,41 @@ mod tests {
                 assert_eq!(a11y.is_active(), !force_disabled && active);
             }
         }
+    }
+
+    #[test]
+    fn a_synthetic_child_claims_the_focus_of_its_focused_element() {
+        let mut builder = new_builder();
+        let canvas = NodeId(1);
+        let item = NodeId(2);
+
+        assert!(builder.push(canvas, test_node()));
+        builder.set_focus(canvas);
+        let mut subtree = A11ySubtreeBuilder::new(canvas, &mut builder);
+        assert!(subtree.push_child(item, test_node()));
+        subtree.set_active_descendant(item);
+
+        builder.pop();
+        assert_eq!(builder.finalize().focus, item);
+    }
+
+    #[test]
+    fn a_synthetic_childs_claim_is_ignored_while_the_focus_is_elsewhere() {
+        let mut builder = new_builder();
+        let other = NodeId(1);
+        let canvas = NodeId(2);
+        let item = NodeId(3);
+
+        assert!(builder.push(other, test_node()));
+        builder.set_focus(other);
+        builder.pop();
+        assert!(builder.push(canvas, test_node()));
+        let mut subtree = A11ySubtreeBuilder::new(canvas, &mut builder);
+        assert!(subtree.push_child(item, test_node()));
+        subtree.set_active_descendant(item);
+
+        builder.pop();
+        assert_eq!(builder.finalize().focus, other);
     }
 
     #[test]
