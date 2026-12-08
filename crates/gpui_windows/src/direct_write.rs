@@ -588,6 +588,15 @@ impl DirectWriteState {
                 0.0,
             )?;
             let width = px(renderer_context.width);
+            // A line's runs, like its glyphs, go left to right.
+            runs.sort_by(|one, other| {
+                let left = |run: &ShapedRun| {
+                    run.glyphs
+                        .first()
+                        .map_or(0.0, |glyph| glyph.position.x.as_f32())
+                };
+                left(one).total_cmp(&left(other))
+            });
 
             Ok(LineLayout {
                 font_size,
@@ -1290,7 +1299,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
     fn DrawGlyphRun(
         &self,
         clientdrawingcontext: *const ::core::ffi::c_void,
-        _baselineoriginx: f32,
+        baselineoriginx: f32,
         _baselineoriginy: f32,
         _measuringmode: DWRITE_MEASURING_MODE,
         glyphrun: *const DWRITE_GLYPH_RUN,
@@ -1380,12 +1389,12 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     .advance_to_utf16_ix(position as usize);
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(u32::from(space)),
-                    position: point(px(context.width), px(0.0)),
+                    position: point(px(x), px(0.0)),
                     index: context.index_converter.utf8_ix,
                     is_emoji: false,
                     is_rtl,
                 });
-                context.width += metrics.width;
+                context.width = context.width.max(x + metrics.width);
             }
             if !glyphs.is_empty() {
                 context.runs.push(ShapedRun { font_id, glyphs });
@@ -1426,6 +1435,17 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             let mut utf16_idx = desc.textPosition as usize;
             let mut glyph_idx = 0;
             let mut glyphs = Vec::with_capacity(glyph_count);
+            // The baseline origin is where the run's reading starts: its left
+            // edge when it runs left to right, its right edge otherwise. A
+            // right-to-left run lists its glyphs in reading order, each
+            // advancing leftward, and its offsets point along that direction.
+            let run_width: f32 = glyph_advances.iter().sum();
+            let run_start = if is_rtl {
+                baselineoriginx - run_width
+            } else {
+                baselineoriginx
+            };
+            let mut advanced = 0.0;
             for (cluster_utf16_len, cluster_glyph_count) in cluster_analyzer {
                 context.index_converter.advance_to_utf16_ix(utf16_idx);
                 utf16_idx += cluster_utf16_len;
@@ -1438,19 +1458,29 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     let is_emoji =
                         color_font && is_color_glyph(font_face, id, &context.components.factory);
                     let this_glyph_idx = glyph_idx + cluster_glyph_idx;
+                    let advance = glyph_advances[this_glyph_idx];
+                    let offset = glyph_offsets[this_glyph_idx];
+                    let x = if is_rtl {
+                        run_start + run_width - advanced - advance - offset.advanceOffset
+                    } else {
+                        run_start + advanced + offset.advanceOffset
+                    };
                     glyphs.push(ShapedGlyph {
                         id,
-                        position: point(
-                            px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
-                            px(-glyph_offsets[this_glyph_idx].ascenderOffset),
-                        ),
+                        position: point(px(x), px(-offset.ascenderOffset)),
                         index: context.index_converter.utf8_ix,
                         is_emoji,
                         is_rtl,
                     });
-                    context.width += glyph_advances[this_glyph_idx];
+                    advanced += advance;
                 }
                 glyph_idx += cluster_glyph_count;
+            }
+            context.width = context.width.max(run_start + run_width);
+            if is_rtl {
+                // Every shaper hands glyphs over in visual order, left to
+                // right.
+                glyphs.reverse();
             }
             context.runs.push(ShapedRun { font_id, glyphs });
         }
@@ -1553,6 +1583,13 @@ impl<'a> StringIndexConverter<'a> {
     }
 
     fn advance_to_utf16_ix(&mut self, utf16_target: usize) {
+        if utf16_target < self.utf16_ix {
+            // In text of mixed direction, DirectWrite can draw a run that
+            // comes earlier in the text after a later one. Seek from the
+            // start again.
+            self.utf8_ix = 0;
+            self.utf16_ix = 0;
+        }
         for (ix, c) in self.text[self.utf8_ix..].char_indices() {
             if self.utf16_ix >= utf16_target {
                 self.utf8_ix += ix;
@@ -1805,7 +1842,9 @@ mod tests {
     use anyhow::Result;
     use gpui::{Font, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px};
     use std::sync::Arc;
-    use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FONT_STRETCH_NORMAL, DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_METRICS,
+    };
 
     #[test]
     fn tabs_preserve_native_advances_and_cursor() -> Result<()> {
@@ -1847,9 +1886,6 @@ mod tests {
                     "a\tb\tc",
                     "é\t𐐀\tz",
                     "a \tb  ",
-                    "אב",
-                    "aאבb",
-                    "a\tאב\tb",
                 ] {
                     let mut native_metrics = DWRITE_TEXT_METRICS::default();
                     unsafe {
@@ -1936,6 +1972,83 @@ mod tests {
     #[test]
     fn unicode_line_separators_preserve_shaped_line_cursor() -> Result<()> {
         check_unicode_separator_cursor('\u{2028}')
+    }
+
+    /// A caret before each character of text that mixes directions draws
+    /// where DirectWrite's own hit test puts that character's leading edge,
+    /// which in right-to-left text is its right edge.
+    #[test]
+    fn carets_in_mixed_direction_text_match_direct_write() -> Result<()> {
+        let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
+        let font = Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        };
+        let font_id = platform_text_system.font_id(&font)?;
+        let font_size = px(16.0);
+        let format = {
+            let state = platform_text_system.state.read();
+            let font = &state.fonts[font_id.0];
+            unsafe {
+                platform_text_system.components.factory.CreateTextFormat(
+                    &font.font_family_h,
+                    &font.font_collection,
+                    font.font_face.GetWeight(),
+                    font.font_face.GetStyle(),
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    font_size.as_f32(),
+                    &platform_text_system.components.locale,
+                )?
+            }
+        };
+        for text in [
+            "אב",
+            "aאבb",
+            "a\tאב\tb",
+            "ab אבג c",
+            "سلام عليكم",
+            "x שלום 12 y",
+        ] {
+            let runs = [TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            }];
+            let shaped = text_system.shape_line(text.into(), font_size, &runs, None);
+            let glyphs: Vec<_> = shaped.runs.iter().flat_map(|run| &run.glyphs).collect();
+            for pair in glyphs.windows(2) {
+                assert!(
+                    pair[0].position.x <= pair[1].position.x,
+                    "{text:?}: visual order"
+                );
+            }
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let layout = unsafe {
+                platform_text_system.components.factory.CreateTextLayout(
+                    &utf16,
+                    &format,
+                    f32::INFINITY,
+                    f32::INFINITY,
+                )?
+            };
+            let mut utf16_index = 0u32;
+            for (index, character) in text.char_indices() {
+                let (mut x, mut y) = (0.0, 0.0);
+                let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+                unsafe {
+                    layout.HitTestTextPosition(utf16_index, false, &mut x, &mut y, &mut metrics)?;
+                }
+                let caret = shaped.caret_x(index, gpui::Affinity::Downstream);
+                assert!(
+                    (caret - px(x)).abs() < px(0.01),
+                    "{text:?}, index={index}: DirectWrite {x}, caret {caret:?}"
+                );
+                utf16_index += character.len_utf16() as u32;
+            }
+        }
+        Ok(())
     }
 
     #[test]
