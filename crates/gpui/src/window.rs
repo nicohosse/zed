@@ -3542,6 +3542,17 @@ impl Window {
             .map_or_else(LayoutDirection::default, |engine| engine.direction)
     }
 
+    /// The direction the element of layout `id` sits in, once its bounds
+    /// are known in this frame: its own, or the one it takes from its
+    /// parent.
+    pub fn layout_direction_of(&self, id: LayoutId) -> LayoutDirection {
+        self.layout_engine
+            .as_ref()
+            .map_or_else(LayoutDirection::default, |engine| {
+                engine.layout_direction(id)
+            })
+    }
+
     /// Sets which way the window lays out elements that set no direction
     /// of their own, such as [`LayoutDirection::RightToLeft`] for a
     /// right-to-left language, and draws the window again.

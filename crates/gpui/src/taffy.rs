@@ -646,6 +646,12 @@ impl TaffyLayoutEngine {
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
 
+    /// The direction node `id` lays out its children in, once its bounds
+    /// are known in this frame.
+    pub fn layout_direction(&self, id: LayoutId) -> LayoutDirection {
+        self.directions.get(&id).copied().unwrap_or(self.direction)
+    }
+
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
             return layout;
@@ -1384,6 +1390,88 @@ mod tests {
             _: &mut App,
         ) {
         }
+    }
+
+    /// A leaf that records the direction it sits in once laid out.
+    struct DirectionProbe(Rc<Cell<Option<LayoutDirection>>>);
+
+    impl Element for DirectionProbe {
+        type RequestLayoutState = LayoutId;
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, LayoutId) {
+            let layout_id = window.request_layout(Style::default(), None, cx);
+            (layout_id, layout_id)
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            layout_id: &mut LayoutId,
+            window: &mut Window,
+            _: &mut App,
+        ) {
+            self.0.set(Some(window.layout_direction_of(*layout_id)));
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut LayoutId,
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+    }
+
+    #[crate::test]
+    fn an_element_knows_the_direction_it_sits_in(cx: &mut TestAppContext) {
+        let (mirrored, kept) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(None)));
+        let probes = (mirrored.clone(), kept.clone());
+        let frames: Rc<Vec<Frame>> = Rc::new(vec![Box::new(move |_: &mut Window| {
+            div()
+                .child(DirectionProbe(probes.0.clone()))
+                .child(
+                    div()
+                        .layout_direction(LayoutDirection::LeftToRight)
+                        .child(DirectionProbe(probes.1.clone())),
+                )
+                .into_any_element()
+        })]);
+        let frame = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+            frame,
+            frames,
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_layout_direction(LayoutDirection::RightToLeft);
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .expect("window should remain open");
+
+        assert_eq!(mirrored.get(), Some(LayoutDirection::RightToLeft));
+        assert_eq!(kept.get(), Some(LayoutDirection::LeftToRight));
     }
 
     #[crate::test]
