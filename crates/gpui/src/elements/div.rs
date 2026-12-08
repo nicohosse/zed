@@ -1449,6 +1449,13 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Set whether this element's work is running, so assistive
+    /// technology waits for it to finish before reading it again.
+    fn aria_busy(mut self, busy: bool) -> Self {
+        self.interactivity().aria.busy = busy;
+        self
+    }
+
     /// Set the expanded state for this element.
     fn aria_expanded(mut self, expanded: bool) -> Self {
         self.interactivity().aria.expanded = Some(expanded);
@@ -2206,6 +2213,7 @@ pub(crate) struct AriaProperties {
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
     pub(crate) disabled: bool,
+    pub(crate) busy: bool,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
@@ -3662,6 +3670,9 @@ impl Interactivity {
         if self.aria.disabled {
             node.set_disabled();
         }
+        if self.aria.busy {
+            node.set_busy();
+        }
         if let Some(expanded) = self.aria.expanded {
             node.set_expanded(expanded);
         }
@@ -4625,6 +4636,18 @@ mod tests {
         interactivity.aria.disabled = true;
         interactivity.write_a11y_info(&mut node);
         assert!(node.is_disabled());
+    }
+
+    #[test]
+    fn a_busy_element_tells_assistive_technology_so() {
+        let mut interactivity = Interactivity::default();
+        let mut node = accesskit::Node::new(accesskit::Role::Switch);
+        interactivity.write_a11y_info(&mut node);
+        assert!(!node.is_busy());
+
+        interactivity.aria.busy = true;
+        interactivity.write_a11y_info(&mut node);
+        assert!(node.is_busy());
     }
 
     #[gpui::test]
