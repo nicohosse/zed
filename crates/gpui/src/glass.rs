@@ -505,6 +505,24 @@ pub const MAX_BLUR_LEVEL: u32 = 5;
 /// the pyramid at least this deep.
 pub const BACKDROP_DETAIL_LEVEL: u32 = 3;
 
+/// The coarse pyramid level that the glass shader compares with a finer one
+/// to measure how busy the backdrop is, which adapts the blur and thickens
+/// glass over flat content. Renderers build the pyramid at least this deep.
+pub const BUSY_COARSE_LEVEL: u32 = 4;
+
+/// How many halvings every glass batch builds, however little it blurs: as
+/// deep as the shader reads, since a level the frame leaves unbuilt holds
+/// another frame's backdrop or none, and reading it there would call a flat
+/// backdrop busy wherever it is not black.
+fn pyramid_depth(deepest_blur: u32) -> u32 {
+    let floor = if BACKDROP_DETAIL_LEVEL > BUSY_COARSE_LEVEL {
+        BACKDROP_DETAIL_LEVEL
+    } else {
+        BUSY_COARSE_LEVEL
+    };
+    deepest_blur.clamp(floor, MAX_BLUR_LEVEL)
+}
+
 impl BlurPlan {
     /// Plans the blur of a deviation of `sigma` device pixels.
     ///
@@ -794,7 +812,7 @@ impl GlassFramePlan {
                     .map(|plan| plan.level)
                     .max()
                     .unwrap_or(0);
-                let levels = deepest.clamp(BACKDROP_DETAIL_LEVEL, MAX_BLUR_LEVEL);
+                let levels = pyramid_depth(deepest);
                 let downsamples = (1..=levels)
                     .map(|level| {
                         let (texel_x, texel_y) = level_texel(level - 1);
@@ -924,6 +942,15 @@ mod tests {
                 (total - sigma).abs() < 0.01,
                 "{sigma}: {plan:?} gives {total}"
             );
+        }
+    }
+
+    #[test]
+    fn every_batch_builds_the_levels_the_shader_reads() {
+        for deepest_blur in 0..=MAX_BLUR_LEVEL {
+            let depth = pyramid_depth(deepest_blur);
+            assert!(depth >= BUSY_COARSE_LEVEL && depth >= BACKDROP_DETAIL_LEVEL);
+            assert!(depth >= deepest_blur && depth <= MAX_BLUR_LEVEL);
         }
     }
 

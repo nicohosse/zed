@@ -75,8 +75,9 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 static const float HALF_PI = 1.5707964;
 static const float GLASS_IOR = 1.5;
 static const float BACKDROP_DETAIL_LEVEL = 3.0;
-static const float2 BUSY_DETAIL = float2(0.02, 0.12);
-static const float2 BUSY_LEVELS = float2(2.0, 5.0);
+static const float2 BUSY_DETAIL = float2(0.04, 0.16);
+static const float2 BUSY_LEVELS = float2(1.0, 4.0);
+static const float BUSY_REACH = 6.0;
 
 cbuffer globals : register(b2) { GlobalParams globals; }
 Texture2D<float4> t_primary : register(t4);
@@ -88,51 +89,51 @@ cbuffer mesh : register(b3) { MeshParams mesh; }
 cbuffer composite : register(b3) { CompositeParams composite; }
 
 struct VertexOutput_vs_full_screen {
-    float4 position_8 : SV_Position;
-};
-
-struct FragmentInput_fs_blit {
     float4 position_9 : SV_Position;
 };
 
-struct FragmentInput_fs_capture {
+struct FragmentInput_fs_blit {
     float4 position_10 : SV_Position;
 };
 
-struct FragmentInput_fs_downsample {
+struct FragmentInput_fs_capture {
     float4 position_11 : SV_Position;
 };
 
-struct FragmentInput_fs_blur {
+struct FragmentInput_fs_downsample {
     float4 position_12 : SV_Position;
 };
 
-struct VertexOutput_vs_glass {
+struct FragmentInput_fs_blur {
     float4 position_13 : SV_Position;
 };
 
-struct FragmentInput_fs_glass {
+struct VertexOutput_vs_glass {
     float4 position_14 : SV_Position;
+};
+
+struct FragmentInput_fs_glass {
+    float4 position_15 : SV_Position;
 };
 
 struct VertexOutput_vs_mesh {
     float3 normal_1 : LOC0;
     float4 color : LOC1;
-    float4 position_15 : SV_Position;
+    float4 position_16 : SV_Position;
 };
 
 struct FragmentInput_fs_mesh {
     float3 normal_2 : LOC0;
     float4 color_1 : LOC1;
-    float4 position_16 : SV_Position;
-};
-
-struct VertexOutput_vs_mesh_composite {
     float4 position_17 : SV_Position;
 };
 
-struct FragmentInput_fs_mesh_composite {
+struct VertexOutput_vs_mesh_composite {
     float4 position_18 : SV_Position;
+};
+
+struct FragmentInput_fs_mesh_composite {
+    float4 position_19 : SV_Position;
 };
 
 float3 srgb_to_linear(float3 srgb)
@@ -320,13 +321,50 @@ float erf_approx(float x)
     return (s - (s / (t2_ * t2_)));
 }
 
-float adaptive_shadow(float2 position_7)
+float busyness(float2 position_7)
 {
-    const float3 _e2 = backdrop_level(position_7, 0.0);
-    const float3 _e4 = backdrop_level(position_7, BACKDROP_DETAIL_LEVEL);
-    float detail = length((_e2 - _e4));
+    float detail = 0.0;
+    uint tap_1 = 0u;
+
+    uint2 loop_bound_1 = uint2(4294967295u, 4294967295u);
+    bool loop_init_1 = true;
+    while(true) {
+        if (all(loop_bound_1 == uint2(0u, 0u))) { break; }
+        loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
+        if (!loop_init_1) {
+            uint _e37 = tap_1;
+            tap_1 = (_e37 + 1u);
+        }
+        loop_init_1 = false;
+        uint _e5 = tap_1;
+        if ((_e5 < 4u)) {
+        } else {
+            break;
+        }
+        {
+            uint _e8 = tap_1;
+            uint _e12 = tap_1;
+            float2 corner_2 = ((float2(float((_e8 & 1u)), float((_e12 >> 1u))) * 2.0) - (1.0).xx);
+            float2 at = (position_7 + (corner_2 * BUSY_REACH));
+            const float3 _e26 = backdrop_level(at, 1.0);
+            const float3 _e28 = linear_to_srgb(saturate(_e26));
+            const float3 _e30 = backdrop_level(at, 4.0);
+            const float3 _e32 = linear_to_srgb(saturate(_e30));
+            float _e33 = detail;
+            detail = (_e33 + length((_e28 - _e32)));
+        }
+    }
+    float _e42 = detail;
+    return smoothstep(0.04, 0.16, (_e42 * 0.25));
+}
+
+float adaptive_shadow(float2 position_8)
+{
+    const float3 _e2 = backdrop_level(position_8, 0.0);
+    const float3 _e4 = backdrop_level(position_8, BACKDROP_DETAIL_LEVEL);
+    float detail_1 = length((_e2 - _e4));
     float brightness = dot(_e4, LUMA);
-    float adapted = clamp(((0.55 + (2.5 * detail)) + (0.6 * (1.0 - brightness))), 0.35, 1.6);
+    float adapted = clamp(((0.55 + (2.5 * detail_1)) + (0.6 * (1.0 - brightness))), 0.35, 1.6);
     float _e24 = glass.shading.w;
     return lerp(1.0, adapted, _e24);
 }
@@ -382,8 +420,8 @@ VertexOutput_vs_full_screen vs_full_screen(uint vertex_id : SV_VertexID)
 {
     FullScreenVarying out_ = (FullScreenVarying)0;
 
-    float2 corner_2 = float2(float(((vertex_id << 1u) & 2u)), float((vertex_id & 2u)));
-    out_.position = float4(((corner_2 * float2(2.0, -2.0)) + float2(-1.0, 1.0)), 0.0, 1.0);
+    float2 corner_3 = float2(float(((vertex_id << 1u) & 2u)), float((vertex_id & 2u)));
+    out_.position = float4(((corner_3 * float2(2.0, -2.0)) + float2(-1.0, 1.0)), 0.0, 1.0);
     FullScreenVarying _e23 = out_;
     const FullScreenVarying fullscreenvarying = _e23;
     const VertexOutput_vs_full_screen fullscreenvarying_1 = { fullscreenvarying.position };
@@ -396,14 +434,14 @@ int2 naga_f2i32(float2 value) {
 
 float4 fs_blit(FragmentInput_fs_blit fragmentinput_fs_blit) : SV_Target0
 {
-    FullScreenVarying input = { fragmentinput_fs_blit.position_9 };
+    FullScreenVarying input = { fragmentinput_fs_blit.position_10 };
     float4 _e6 = t_primary.Load(int3(naga_f2i32(input.position.xy), int(0)));
     return _e6;
 }
 
 float4 fs_capture(FragmentInput_fs_capture fragmentinput_fs_capture) : SV_Target0
 {
-    FullScreenVarying input_1 = { fragmentinput_fs_capture.position_10 };
+    FullScreenVarying input_1 = { fragmentinput_fs_capture.position_11 };
     float4 color_2 = t_primary.Load(int3(naga_f2i32(input_1.position.xy), int(0)));
     const float3 _e8 = srgb_to_linear(color_2.xyz);
     return float4(_e8, color_2.w);
@@ -411,7 +449,7 @@ float4 fs_capture(FragmentInput_fs_capture fragmentinput_fs_capture) : SV_Target
 
 float4 fs_downsample(FragmentInput_fs_downsample fragmentinput_fs_downsample) : SV_Target0
 {
-    FullScreenVarying input_2 = { fragmentinput_fs_downsample.position_11 };
+    FullScreenVarying input_2 = { fragmentinput_fs_downsample.position_12 };
     float2 _e7 = blur.texel_size;
     float2 center_ = ((input_2.position.xy * 2.0) * _e7);
     float2 _e11 = blur.texel_size;
@@ -429,7 +467,7 @@ int naga_f2i32(float value) {
 
 float4 fs_blur(FragmentInput_fs_blur fragmentinput_fs_blur) : SV_Target0
 {
-    FullScreenVarying input_3 = { fragmentinput_fs_blur.position_12 };
+    FullScreenVarying input_3 = { fragmentinput_fs_blur.position_13 };
     bool local = (bool)0;
     float4 sum = (float4)0;
     float weights = 1.0;
@@ -458,16 +496,16 @@ float4 fs_blur(FragmentInput_fs_blur fragmentinput_fs_blur) : SV_Target0
     float falloff = (-0.5 / (_e33 * _e36));
     const float4 _e40 = sample_source(center_1);
     sum = _e40;
-    uint2 loop_bound_1 = uint2(4294967295u, 4294967295u);
-    bool loop_init_1 = true;
+    uint2 loop_bound_2 = uint2(4294967295u, 4294967295u);
+    bool loop_init_2 = true;
     while(true) {
-        if (all(loop_bound_1 == uint2(0u, 0u))) { break; }
-        loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
-        if (!loop_init_1) {
+        if (all(loop_bound_2 == uint2(0u, 0u))) { break; }
+        loop_bound_2 -= uint2(loop_bound_2.y == 0u, 1u);
+        if (!loop_init_2) {
             int _e67 = tap;
             tap = asint(asuint(_e67) + asuint(int(1)));
         }
-        loop_init_1 = false;
+        loop_init_2 = false;
         int _e46 = tap;
         if ((_e46 <= radius_2)) {
         } else {
@@ -508,15 +546,15 @@ VertexOutput_vs_glass vs_glass(uint vertex_id_1 : SV_VertexID)
 
 float4 fs_glass(FragmentInput_fs_glass fragmentinput_fs_glass) : SV_Target0
 {
-    GlassVarying input_4 = { fragmentinput_fs_glass.position_14 };
+    GlassVarying input_4 = { fragmentinput_fs_glass.position_15 };
     float shadow_alpha = 0.0;
     bool local_1 = (bool)0;
     float3 body = (float3)0;
     float highlight = (float)0;
 
-    float2 position_19 = input_4.position.xy;
+    float2 position_20 = input_4.position.xy;
     float materialize = glass.state.x;
-    const float _e7 = glass_distance(position_19);
+    const float _e7 = glass_distance(position_20);
     float coverage = saturate((0.5 - _e7));
     float _e16 = glass.shadow.w;
     if ((_e16 > 0.0)) {
@@ -527,12 +565,12 @@ float4 fs_glass(FragmentInput_fs_glass fragmentinput_fs_glass) : SV_Target0
     bool _e24 = local_1;
     if (_e24) {
         float4 _e27 = glass.shading;
-        const float _e30 = glass_distance((position_19 - _e27.yz));
+        const float _e30 = glass_distance((position_20 - _e27.yz));
         float _e34 = glass.shading.x;
         const float _e38 = erf_approx((_e30 / (_e34 * 1.4142135)));
         float falloff_1 = (0.5 - (0.5 * _e38));
         float _e46 = glass.shadow.w;
-        const float _e48 = adaptive_shadow(position_19);
+        const float _e48 = adaptive_shadow(position_20);
         shadow_alpha = (((_e46 * falloff_1) * _e48) * materialize);
     }
     float4 _e53 = glass.shadow;
@@ -546,14 +584,14 @@ float4 fs_glass(FragmentInput_fs_glass fragmentinput_fs_glass) : SV_Target0
     float _e65 = glass.optics.z;
     float depth = saturate((-(_e7) / _e65));
     float rim_side = (1.0 - depth);
-    const float2 _e70 = glass_normal(position_19);
+    const float2 _e70 = glass_normal(position_20);
     float rim_side_4_ = (((rim_side * rim_side) * rim_side) * rim_side);
     float slope = (((rim_side * rim_side) * rim_side) * pow(max((1.0 - rim_side_4_), 0.0001), -0.75));
     float tilt = atan(slope);
     float deviation = (tilt - asin((sin(tilt) / GLASS_IOR)));
     float bend = (deviation / 0.8410687);
     float4 _e93 = glass.glow;
-    float2 from_touch = (position_19 - _e93.xy);
+    float2 from_touch = (position_20 - _e93.xy);
     float _e99 = glass.glow.z;
     float moved_reach = (max(_e99, 1.0) * 1.5);
     float moved = exp((-(dot(from_touch, from_touch)) / (moved_reach * moved_reach)));
@@ -561,94 +599,92 @@ float4 fs_glass(FragmentInput_fs_glass fragmentinput_fs_glass) : SV_Target0
     float4 _e116 = glass.motion;
     float2 displacement = ((((_e70 * _e112) + (_e116.xy * moved)) * bend) * materialize);
     float dispersion = glass.surface.x;
-    const float3 _e130 = blurred_backdrop((position_19 + (displacement * (1.0 + dispersion))));
-    const float3 _e133 = blurred_backdrop((position_19 + displacement));
-    const float3 _e139 = blurred_backdrop((position_19 + (displacement * (1.0 - dispersion))));
+    const float3 _e130 = blurred_backdrop((position_20 + (displacement * (1.0 + dispersion))));
+    const float3 _e133 = blurred_backdrop((position_20 + displacement));
+    const float3 _e139 = blurred_backdrop((position_20 + (displacement * (1.0 - dispersion))));
     body = float3(_e130.x, _e133.y, _e139.z);
-    const float3 _e146 = backdrop_level(position_19, 2.0);
-    const float3 _e148 = backdrop_level(position_19, 5.0);
-    float busy = smoothstep(0.02, 0.12, length((_e146 - _e148)));
+    const float _e143 = busyness(position_20);
     float blur_adaptivity = glass.glow.w;
     if ((blur_adaptivity > 0.0)) {
-        const float3 _e163 = backdrop_level((position_19 + (displacement * (1.0 + dispersion))), 0.0);
-        const float3 _e167 = backdrop_level((position_19 + displacement), 0.0);
-        const float3 _e174 = backdrop_level((position_19 + (displacement * (1.0 - dispersion))), 0.0);
-        float3 sharp = float3(_e163.x, _e167.y, _e174.z);
-        float3 _e177 = body;
-        body = lerp(sharp, _e177, lerp(1.0, busy, blur_adaptivity));
+        const float3 _e155 = backdrop_level((position_20 + (displacement * (1.0 + dispersion))), 0.0);
+        const float3 _e159 = backdrop_level((position_20 + displacement), 0.0);
+        const float3 _e166 = backdrop_level((position_20 + (displacement * (1.0 - dispersion))), 0.0);
+        float3 sharp = float3(_e155.x, _e159.y, _e166.z);
+        float3 _e169 = body;
+        body = lerp(sharp, _e169, lerp(1.0, _e143, blur_adaptivity));
     }
-    float flat = (1.0 - busy);
+    float flat = (1.0 - _e143);
     if ((materialize < 1.0)) {
-        const float3 _e186 = backdrop_level(position_19, 0.0);
-        float3 _e187 = body;
-        body = lerp(_e186, _e187, materialize);
+        const float3 _e178 = backdrop_level(position_20, 0.0);
+        float3 _e179 = body;
+        body = lerp(_e178, _e179, materialize);
     }
-    float3 _e189 = body;
-    float backdrop_luma = dot(_e189, LUMA);
-    float3 _e193 = body;
-    float _e197 = glass.optics.y;
-    body = max(lerp((backdrop_luma).xxx, _e193, lerp(1.0, _e197, materialize)), (0.0).xxx);
-    float4 _e206 = glass.tint;
-    const float3 _e208 = srgb_to_linear(_e206.xyz);
-    float tint_luma = max(dot(_e208, LUMA), 0.0001);
-    float _e216 = glass.state.y;
-    float _e220 = glass.shading.w;
-    float tone = lerp(tint_luma, backdrop_luma, (_e216 * _e220));
-    float3 toned_tint = min((_e208 * (tone / tint_luma)), (1.0).xxx);
-    const float3 _e229 = backdrop_level(position_19, BACKDROP_DETAIL_LEVEL);
-    float _e233 = glass.tint.w;
-    float _e237 = glass.motion.z;
-    float _e243 = glass.state.w;
-    const float _e244 = legible_alpha(_e229, toned_tint, max(_e233, (_e237 * flat)), _e243);
-    float3 _e245 = body;
-    body = lerp(_e245, toned_tint, (_e244 * materialize));
-    float4 _e250 = glass.light;
-    float facing = dot(_e70, _e250.xy);
+    float3 _e181 = body;
+    float backdrop_luma = dot(_e181, LUMA);
+    float3 _e185 = body;
+    float _e189 = glass.optics.y;
+    body = max(lerp((backdrop_luma).xxx, _e185, lerp(1.0, _e189, materialize)), (0.0).xxx);
+    float4 _e198 = glass.tint;
+    const float3 _e200 = srgb_to_linear(_e198.xyz);
+    float tint_luma = max(dot(_e200, LUMA), 0.0001);
+    float _e208 = glass.state.y;
+    float _e212 = glass.shading.w;
+    float tone = lerp(tint_luma, backdrop_luma, (_e208 * _e212));
+    float3 toned_tint = min((_e200 * (tone / tint_luma)), (1.0).xxx);
+    const float3 _e221 = backdrop_level(position_20, BACKDROP_DETAIL_LEVEL);
+    float _e225 = glass.tint.w;
+    float _e229 = glass.motion.z;
+    float _e235 = glass.state.w;
+    const float _e236 = legible_alpha(_e221, toned_tint, max(_e225, (_e229 * flat)), _e235);
+    float3 _e237 = body;
+    body = lerp(_e237, toned_tint, (_e236 * materialize));
+    float4 _e242 = glass.light;
+    float facing = dot(_e70, _e242.xy);
     float toward = saturate(facing);
     float away = saturate(-(facing));
-    float _e259 = glass.rim.w;
-    float _e263 = glass.motion.w;
-    float rim_strength = ((_e259 * (1.0 + (_e263 * flat))) * materialize);
-    float _e272 = glass.light.w;
-    float shade = ((((_e272 * materialize) * rim_side) * rim_side) * pow(away, 1.5));
-    float3 _e279 = body;
-    body = (_e279 * (1.0 - shade));
+    float _e251 = glass.rim.w;
+    float _e255 = glass.motion.w;
+    float rim_strength = ((_e251 * (1.0 + (_e255 * flat))) * materialize);
+    float _e264 = glass.light.w;
+    float shade = ((((_e264 * materialize) * rim_side) * rim_side) * pow(away, 1.5));
+    float3 _e271 = body;
+    body = (_e271 * (1.0 - shade));
     float fresnel = pow((1.0 - cos(tilt)), 5.0);
-    float _e291 = glass.light.z;
-    highlight = ((_e291 * fresnel) * ((toward * toward) + ((0.45 * away) * away)));
-    float _e304 = glass.surface.z;
-    float line_ = saturate((1.0 - (-(_e7) / max(_e304, 0.5))));
-    float _e311 = highlight;
-    highlight = (_e311 + (line_ * (0.35 + (0.65 * saturate((toward + (0.5 * away)))))));
-    float3 _e322 = body;
-    float4 _e325 = glass.rim;
-    const float3 _e327 = srgb_to_linear(_e325.xyz);
-    float _e328 = highlight;
-    body = (_e322 + ((_e327 * _e328) * rim_strength));
-    float _e335 = glass.glow_color.w;
-    if ((_e335 > 0.0)) {
-        float4 _e340 = glass.glow;
-        float2 offset_1 = (position_19 - _e340.xy);
-        float _e346 = glass.glow.z;
-        float spread = max(_e346, 1.0);
+    float _e283 = glass.light.z;
+    highlight = ((_e283 * fresnel) * ((toward * toward) + ((0.45 * away) * away)));
+    float _e296 = glass.surface.z;
+    float line_ = saturate((1.0 - (-(_e7) / max(_e296, 0.5))));
+    float _e303 = highlight;
+    highlight = (_e303 + (line_ * (0.35 + (0.65 * saturate((toward + (0.5 * away)))))));
+    float3 _e314 = body;
+    float4 _e317 = glass.rim;
+    const float3 _e319 = srgb_to_linear(_e317.xyz);
+    float _e320 = highlight;
+    body = (_e314 + ((_e319 * _e320) * rim_strength));
+    float _e327 = glass.glow_color.w;
+    if ((_e327 > 0.0)) {
+        float4 _e332 = glass.glow;
+        float2 offset_1 = (position_20 - _e332.xy);
+        float _e338 = glass.glow.z;
+        float spread = max(_e338, 1.0);
         float falloff_2 = exp(((-2.5 * dot(offset_1, offset_1)) / (spread * spread)));
         float away_from_touch = saturate(dot(_e70, (offset_1 / (max(length(offset_1), 0.001)).xx)));
         float edge = ((rim_side * rim_side) * (0.35 + (0.65 * away_from_touch)));
-        float _e371 = glass.glow_color.w;
-        float glow = (((_e371 * materialize) * falloff_2) * (0.25 + (1.5 * edge)));
-        float3 _e379 = body;
-        float4 _e382 = glass.glow_color;
-        const float3 _e384 = srgb_to_linear(_e382.xyz);
-        body = (_e379 + (_e384 * glow));
+        float _e363 = glass.glow_color.w;
+        float glow = (((_e363 * materialize) * falloff_2) * (0.25 + (1.5 * edge)));
+        float3 _e371 = body;
+        float4 _e374 = glass.glow_color;
+        const float3 _e376 = srgb_to_linear(_e374.xyz);
+        body = (_e371 + (_e376 * glow));
     }
-    float3 _e387 = body;
-    const float3 _e389 = linear_to_srgb(saturate(_e387));
-    const float _e390 = dither(position_19);
-    float3 color_3 = saturate((_e389 + ((_e390 / 510.0)).xxx));
-    float _e396 = shadow_alpha;
-    float alpha_2 = (coverage + (_e396 * (1.0 - coverage)));
-    const float4 _e406 = finish_color(((color_3 * coverage) + (shadow * (1.0 - coverage))), alpha_2);
-    return _e406;
+    float3 _e379 = body;
+    const float3 _e381 = linear_to_srgb(saturate(_e379));
+    const float _e382 = dither(position_20);
+    float3 color_3 = saturate((_e381 + ((_e382 / 510.0)).xxx));
+    float _e388 = shadow_alpha;
+    float alpha_2 = (coverage + (_e388 * (1.0 - coverage)));
+    const float4 _e398 = finish_color(((color_3 * coverage) + (shadow * (1.0 - coverage))), alpha_2);
+    return _e398;
 }
 
 VertexOutput_vs_mesh vs_mesh(MeshVertex vertex)
@@ -669,7 +705,7 @@ VertexOutput_vs_mesh vs_mesh(MeshVertex vertex)
 
 float4 fs_mesh(FragmentInput_fs_mesh fragmentinput_fs_mesh) : SV_Target0
 {
-    MeshVarying input_5 = { fragmentinput_fs_mesh.position_16, fragmentinput_fs_mesh.normal_2, fragmentinput_fs_mesh.color_1 };
+    MeshVarying input_5 = { fragmentinput_fs_mesh.position_17, fragmentinput_fs_mesh.normal_2, fragmentinput_fs_mesh.color_1 };
     float3 normal = (float3)0;
 
     normal = normalize(input_5.normal);
@@ -724,12 +760,12 @@ uint2 NagaMipDimensions2D(Texture2D<float4> tex, uint mip_level)
 
 float4 fs_mesh_composite(FragmentInput_fs_mesh_composite fragmentinput_fs_mesh_composite) : SV_Target0
 {
-    FullScreenVarying input_6 = { fragmentinput_fs_mesh_composite.position_18 };
+    FullScreenVarying input_6 = { fragmentinput_fs_mesh_composite.position_19 };
     float radius = (float)0;
 
-    float2 position_20 = input_6.position.xy;
+    float2 position_21 = input_6.position.xy;
     float4 _e5 = composite.bounds;
-    float2 local_6 = (position_20 - _e5.xy);
+    float2 local_6 = (position_21 - _e5.xy);
     float2 uv_3 = (local_6 / float2(NagaMipDimensions2D(t_primary, int(0))));
     float4 color_5 = t_primary.SampleLevel(s_linear, uv_3, 0.0);
     float4 _e19 = composite.bounds;
@@ -741,9 +777,9 @@ float4 fs_mesh_composite(FragmentInput_fs_mesh_composite fragmentinput_fs_mesh_c
         radius = ((from_center_1.y < 0.0) ? radii_1.y : radii_1.z);
     }
     float _e45 = radius;
-    float2 corner_3 = ((abs(from_center_1) - half_size_1) + (_e45).xx);
+    float2 corner_4 = ((abs(from_center_1) - half_size_1) + (_e45).xx);
     float _e58 = radius;
-    float distance_2 = ((length(max(corner_3, (0.0).xx)) + min(max(corner_3.x, corner_3.y), 0.0)) - _e58);
+    float distance_2 = ((length(max(corner_4, (0.0).xx)) + min(max(corner_4.x, corner_4.y), 0.0)) - _e58);
     float clip_ = saturate((0.5 - distance_2));
     const float4 _e67 = finish_color((color_5.xyz * clip_), (color_5.w * clip_));
     return _e67;

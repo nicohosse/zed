@@ -27,12 +27,17 @@ const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 const HALF_PI: f32 = 1.5707964;
 const GLASS_IOR: f32 = 1.5;
 const BACKDROP_DETAIL_LEVEL: f32 = 3.0;
-// How much detail, as the linear-light distance between the backdrop and
-// its coarse pyramid level, starts and completes the full blur where the
-// blur adapts.
-const BUSY_DETAIL: vec2<f32> = vec2<f32>(0.02, 0.12);
-// The pyramid levels whose difference measures how busy the backdrop is.
-const BUSY_LEVELS: vec2<f32> = vec2<f32>(2.0, 5.0);
+// How much detail, as the distance in sRGB between a fine and a coarse
+// pyramid level averaged over the busy taps, makes the backdrop start and
+// finish counting as busy. sRGB, close to even in lightness, weighs the same
+// detail alike on a light and a dark backdrop.
+const BUSY_DETAIL: vec2<f32> = vec2<f32>(0.04, 0.16);
+// The pyramid levels whose difference measures how busy the backdrop is:
+// the fine one keeps the strokes of small text, the coarse one spans a word.
+const BUSY_LEVELS: vec2<f32> = vec2<f32>(1.0, 4.0);
+// How far, in device pixels along each axis, the four taps that measure how
+// busy the backdrop is lie from the position they measure.
+const BUSY_REACH: f32 = 6.0;
 
 fn srgb_to_linear(srgb: vec3<f32>) -> vec3<f32> {
     let cutoff = srgb < vec3<f32>(0.04045);
@@ -272,6 +277,22 @@ fn erf_approx(x: f32) -> f32 {
     return s - s / (t2 * t2);
 }
 
+// How busy the backdrop is around `position`, from 0 over plain content to
+// 1 over detail: the detail finer than a word, averaged over four taps
+// around it, so it changes smoothly across a passage rather than glyph by
+// glyph.
+fn busyness(position: vec2<f32>) -> f32 {
+    var detail = 0.0;
+    for (var tap = 0u; tap < 4u; tap += 1u) {
+        let corner = vec2<f32>(f32(tap & 1u), f32(tap >> 1u)) * 2.0 - 1.0;
+        let at = position + corner * BUSY_REACH;
+        let fine = linear_to_srgb(saturate(backdrop_level(at, BUSY_LEVELS.x)));
+        let coarse = linear_to_srgb(saturate(backdrop_level(at, BUSY_LEVELS.y)));
+        detail += length(fine - coarse);
+    }
+    return smoothstep(BUSY_DETAIL.x, BUSY_DETAIL.y, detail * 0.25);
+}
+
 // How strong the drop shadow is beneath `position`: deeper over busy content,
 // where it separates the glass from detail, and lighter over plain light
 // backgrounds, where a strong shadow looks dirty.
@@ -360,14 +381,7 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         blurred_backdrop(position + displacement).g,
         blurred_backdrop(position + displacement * (1.0 - dispersion)).b,
     );
-    // How busy the backdrop is, from 0 over plain content to 1 over
-    // detail: measured between two coarse levels, so it changes smoothly
-    // across a passage rather than glyph by glyph.
-    let busy = smoothstep(
-        BUSY_DETAIL.x,
-        BUSY_DETAIL.y,
-        length(backdrop_level(position, BUSY_LEVELS.x) - backdrop_level(position, BUSY_LEVELS.y)),
-    );
+    let busy = busyness(position);
     // The blur adapts to what lies beneath: plain content shows through
     // clear, and only busy content, whose detail would show through text,
     // takes the full blur.

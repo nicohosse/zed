@@ -631,11 +631,11 @@ fn glass_shapes_melt_together_when_close() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Plain black on the left and fine black and white stripes on the right,
-/// under one glass layer drawn in `style`.
-fn over_plain_and_busy(style: GlassStyle) -> anyhow::Result<image::RgbaImage> {
+/// Plain `ground` on the left and fine black and white stripes on the
+/// right, under one glass layer drawn in `style`.
+fn over_plain_and_busy(style: GlassStyle, ground: Hsla) -> anyhow::Result<image::RgbaImage> {
     let mut scene = Scene::default();
-    scene.insert_primitive(quad(rect(0., 0., 80., 96.), gpui::black()));
+    scene.insert_primitive(quad(rect(0., 0., 80., 96.), ground));
     for stripe in 0..20 {
         let color = if stripe % 2 == 0 {
             gpui::black()
@@ -663,11 +663,14 @@ fn glass_thickens_its_tint_over_a_flat_backdrop_only() -> anyhow::Result<()> {
         tint: gpui::blue().opacity(0.1),
         ..plain_glass()
     };
-    let plain = over_plain_and_busy(thin)?;
-    let floored = over_plain_and_busy(GlassStyle {
-        flat_tint: 0.6,
-        ..thin
-    })?;
+    let plain = over_plain_and_busy(thin, gpui::black())?;
+    let floored = over_plain_and_busy(
+        GlassStyle {
+            flat_tint: 0.6,
+            ..thin
+        },
+        gpui::black(),
+    )?;
 
     // Over plain black the tint thickens to the flat tint.
     let (before, after) = (channel(&plain, 40, 48, 2), channel(&floored, 40, 48, 2));
@@ -687,11 +690,14 @@ fn glass_brightens_its_rim_over_a_flat_backdrop_only() -> anyhow::Result<()> {
         light_angle: 315.,
         ..plain_glass()
     };
-    let plain = over_plain_and_busy(lit)?;
-    let brightened = over_plain_and_busy(GlassStyle {
-        flat_rim: 1.,
-        ..lit
-    })?;
+    let plain = over_plain_and_busy(lit, gpui::black())?;
+    let brightened = over_plain_and_busy(
+        GlassStyle {
+            flat_rim: 1.,
+            ..lit
+        },
+        gpui::black(),
+    )?;
 
     // On the top edge over plain black the rim is brighter.
     let (before, after) = (channel(&plain, 40, 16, 1), channel(&brightened, 40, 16, 1));
@@ -700,4 +706,38 @@ fn glass_brightens_its_rim_over_a_flat_backdrop_only() -> anyhow::Result<()> {
     let (before, after) = (mean(&plain, 120, 16, 1), mean(&brightened, 120, 16, 1));
     assert!((after - before).abs() < 0.03, "{after} != {before}");
     Ok(())
+}
+
+#[test]
+fn glass_that_barely_blurs_still_finds_a_white_backdrop_flat() -> anyhow::Result<()> {
+    // Clear glass blurs too little to need the deep levels of the pyramid,
+    // which the flat measure reads all the same; over white, a level left
+    // unbuilt would call the backdrop busy.
+    let thin = GlassStyle {
+        tint: gpui::red().opacity(0.1),
+        blur: px(1.),
+        ..plain_glass()
+    };
+    let plain = over_plain_and_busy(thin, gpui::white())?;
+    let floored = over_plain_and_busy(
+        GlassStyle {
+            flat_tint: 0.6,
+            ..thin
+        },
+        gpui::white(),
+    )?;
+
+    // Over plain white the red tint thickens, taking green away.
+    let (before, after) = (channel(&plain, 40, 48, 1), channel(&floored, 40, 48, 1));
+    assert!(after < before - 0.2, "{after} >= {before} - 0.2");
+    Ok(())
+}
+
+#[test]
+fn the_shader_reads_the_pyramid_levels_the_plan_builds() {
+    let shader = include_str!("shaders_effects.wgsl");
+    let busy = format!("const BUSY_LEVELS: vec2<f32> = vec2<f32>(1.0, {}.0);", gpui::BUSY_COARSE_LEVEL);
+    let detail = format!("const BACKDROP_DETAIL_LEVEL: f32 = {}.0;", gpui::BACKDROP_DETAIL_LEVEL);
+    assert!(shader.contains(&busy), "the shader's busy levels differ from {busy}");
+    assert!(shader.contains(&detail), "the shader's detail level differs from {detail}");
 }

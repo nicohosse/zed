@@ -75,8 +75,9 @@ constant metal::float3 LUMA = metal::float3(0.2126, 0.7152, 0.0722);
 constant float HALF_PI = 1.5707964;
 constant float GLASS_IOR = 1.5;
 constant float BACKDROP_DETAIL_LEVEL = 3.0;
-constant metal::float2 BUSY_DETAIL = metal::float2(0.02, 0.12);
-constant metal::float2 BUSY_LEVELS = metal::float2(2.0, 5.0);
+constant metal::float2 BUSY_DETAIL = metal::float2(0.04, 0.16);
+constant metal::float2 BUSY_LEVELS = metal::float2(1.0, 4.0);
+constant float BUSY_REACH = 6.0;
 
 metal::float3 srgb_to_linear(
     metal::float3 srgb
@@ -294,17 +295,57 @@ float erf_approx(
     return s - (s / (t2_ * t2_));
 }
 
-float adaptive_shadow(
+float busyness(
     metal::float2 position_7,
     metal::texture2d<float, metal::access::sample> t_secondary,
     metal::sampler s_linear,
     constant GlassParams& glass
 ) {
-    metal::float3 _e2 = backdrop_level(position_7, 0.0, t_secondary, s_linear, glass);
-    metal::float3 _e4 = backdrop_level(position_7, BACKDROP_DETAIL_LEVEL, t_secondary, s_linear, glass);
-    float detail = metal::length(_e2 - _e4);
+    float detail = 0.0;
+    uint tap_1 = 0u;
+    uint2 loop_bound_1 = uint2(4294967295u);
+    bool loop_init_1 = true;
+    while(true) {
+        if (metal::all(loop_bound_1 == uint2(0u))) { break; }
+        loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
+        if (!loop_init_1) {
+            uint _e37 = tap_1;
+            tap_1 = _e37 + 1u;
+        }
+        loop_init_1 = false;
+        uint _e5 = tap_1;
+        if (_e5 < 4u) {
+        } else {
+            break;
+        }
+        {
+            uint _e8 = tap_1;
+            uint _e12 = tap_1;
+            metal::float2 corner_2 = (metal::float2(static_cast<float>(_e8 & 1u), static_cast<float>(_e12 >> 1u)) * 2.0) - metal::float2(1.0);
+            metal::float2 at = position_7 + (corner_2 * BUSY_REACH);
+            metal::float3 _e26 = backdrop_level(at, 1.0, t_secondary, s_linear, glass);
+            metal::float3 _e28 = linear_to_srgb(metal::saturate(_e26));
+            metal::float3 _e30 = backdrop_level(at, 4.0, t_secondary, s_linear, glass);
+            metal::float3 _e32 = linear_to_srgb(metal::saturate(_e30));
+            float _e33 = detail;
+            detail = _e33 + metal::length(_e28 - _e32);
+        }
+    }
+    float _e42 = detail;
+    return metal::smoothstep(0.04, 0.16, _e42 * 0.25);
+}
+
+float adaptive_shadow(
+    metal::float2 position_8,
+    metal::texture2d<float, metal::access::sample> t_secondary,
+    metal::sampler s_linear,
+    constant GlassParams& glass
+) {
+    metal::float3 _e2 = backdrop_level(position_8, 0.0, t_secondary, s_linear, glass);
+    metal::float3 _e4 = backdrop_level(position_8, BACKDROP_DETAIL_LEVEL, t_secondary, s_linear, glass);
+    float detail_1 = metal::length(_e2 - _e4);
     float brightness = metal::dot(_e4, LUMA);
-    float adapted = metal::clamp((0.55 + (2.5 * detail)) + (0.6 * (1.0 - brightness)), 0.35, 1.6);
+    float adapted = metal::clamp((0.55 + (2.5 * detail_1)) + (0.6 * (1.0 - brightness)), 0.35, 1.6);
     float _e24 = glass.shading.w;
     return metal::mix(1.0, adapted, _e24);
 }
@@ -368,8 +409,8 @@ vertex vs_full_screenOutput vs_full_screen(
   uint vertex_id [[vertex_id]]
 ) {
     FullScreenVarying out = {};
-    metal::float2 corner_2 = metal::float2(static_cast<float>((vertex_id << 1u) & 2u), static_cast<float>(vertex_id & 2u));
-    out.position = metal::float4((corner_2 * metal::float2(2.0, -2.0)) + metal::float2(-1.0, 1.0), 0.0, 1.0);
+    metal::float2 corner_3 = metal::float2(static_cast<float>((vertex_id << 1u) & 2u), static_cast<float>(vertex_id & 2u));
+    out.position = metal::float4((corner_3 * metal::float2(2.0, -2.0)) + metal::float2(-1.0, 1.0), 0.0, 1.0);
     FullScreenVarying _e23 = out;
     const auto _tmp = _e23;
     return vs_full_screenOutput { _tmp.position };
@@ -386,10 +427,10 @@ struct fs_blitOutput {
     metal::float4 member_1 [[color(0)]];
 };
 fragment fs_blitOutput fs_blit(
-  metal::float4 position_8 [[position]]
+  metal::float4 position_9 [[position]]
 , metal::texture2d<float, metal::access::sample> t_primary [[texture(0)]]
 ) {
-    const FullScreenVarying input = { position_8 };
+    const FullScreenVarying input = { position_9 };
     metal::float4 _e6 = t_primary.read(metal::uint2(naga_f2i32(input.position.xy)), 0);
     return fs_blitOutput { _e6 };
 }
@@ -401,10 +442,10 @@ struct fs_captureOutput {
     metal::float4 member_2 [[color(0)]];
 };
 fragment fs_captureOutput fs_capture(
-  metal::float4 position_9 [[position]]
+  metal::float4 position_10 [[position]]
 , metal::texture2d<float, metal::access::sample> t_primary [[texture(0)]]
 ) {
-    const FullScreenVarying input_1 = { position_9 };
+    const FullScreenVarying input_1 = { position_10 };
     metal::float4 color = t_primary.read(metal::uint2(naga_f2i32(input_1.position.xy)), 0);
     metal::float3 _e8 = srgb_to_linear(color.xyz);
     return fs_captureOutput { metal::float4(_e8, color.w) };
@@ -417,12 +458,12 @@ struct fs_downsampleOutput {
     metal::float4 member_3 [[color(0)]];
 };
 fragment fs_downsampleOutput fs_downsample(
-  metal::float4 position_10 [[position]]
+  metal::float4 position_11 [[position]]
 , metal::texture2d<float, metal::access::sample> t_primary [[texture(0)]]
 , metal::sampler s_linear [[sampler(0)]]
 , constant BlurParams& blur [[buffer(11)]]
 ) {
-    const FullScreenVarying input_2 = { position_10 };
+    const FullScreenVarying input_2 = { position_11 };
     metal::float2 _e7 = blur.texel_size;
     metal::float2 center = (input_2.position.xy * 2.0) * _e7;
     metal::float2 _e11 = blur.texel_size;
@@ -445,12 +486,12 @@ struct fs_blurOutput {
     metal::float4 member_4 [[color(0)]];
 };
 fragment fs_blurOutput fs_blur(
-  metal::float4 position_11 [[position]]
+  metal::float4 position_12 [[position]]
 , metal::texture2d<float, metal::access::sample> t_primary [[texture(0)]]
 , metal::sampler s_linear [[sampler(0)]]
 , constant BlurParams& blur [[buffer(11)]]
 ) {
-    const FullScreenVarying input_3 = { position_11 };
+    const FullScreenVarying input_3 = { position_12 };
     bool local = {};
     metal::float4 sum = {};
     float weights = 1.0;
@@ -478,16 +519,16 @@ fragment fs_blurOutput fs_blur(
     float falloff = -0.5 / (_e33 * _e36);
     metal::float4 _e40 = sample_source(center_1, t_primary, s_linear, blur);
     sum = _e40;
-    uint2 loop_bound_1 = uint2(4294967295u);
-    bool loop_init_1 = true;
+    uint2 loop_bound_2 = uint2(4294967295u);
+    bool loop_init_2 = true;
     while(true) {
-        if (metal::all(loop_bound_1 == uint2(0u))) { break; }
-        loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
-        if (!loop_init_1) {
+        if (metal::all(loop_bound_2 == uint2(0u))) { break; }
+        loop_bound_2 -= uint2(loop_bound_2.y == 0u, 1u);
+        if (!loop_init_2) {
             int _e67 = tap;
             tap = as_type<int>(as_type<uint>(_e67) + as_type<uint>(1));
         }
-        loop_init_1 = false;
+        loop_init_2 = false;
         int _e46 = tap;
         if (_e46 <= radius_2) {
         } else {
@@ -540,21 +581,21 @@ struct fs_glassOutput {
     metal::float4 member_6 [[color(0)]];
 };
 fragment fs_glassOutput fs_glass(
-  metal::float4 position_12 [[position]]
+  metal::float4 position_13 [[position]]
 , constant GlobalParams& globals [[buffer(10)]]
 , metal::texture2d<float, metal::access::sample> t_primary [[texture(0)]]
 , metal::texture2d<float, metal::access::sample> t_secondary [[texture(1)]]
 , metal::sampler s_linear [[sampler(0)]]
 , constant GlassParams& glass [[buffer(11)]]
 ) {
-    const GlassVarying input_4 = { position_12 };
+    const GlassVarying input_4 = { position_13 };
     float shadow_alpha = 0.0;
     bool local_1 = {};
     metal::float3 body = {};
     float highlight = {};
-    metal::float2 position_13 = input_4.position.xy;
+    metal::float2 position_14 = input_4.position.xy;
     float materialize = glass.state.x;
-    float _e7 = glass_distance(position_13, glass);
+    float _e7 = glass_distance(position_14, glass);
     float coverage = metal::saturate(0.5 - _e7);
     float _e16 = glass.shadow.w;
     if (_e16 > 0.0) {
@@ -565,12 +606,12 @@ fragment fs_glassOutput fs_glass(
     bool _e24 = local_1;
     if (_e24) {
         metal::float4 _e27 = glass.shading;
-        float _e30 = glass_distance(position_13 - _e27.yz, glass);
+        float _e30 = glass_distance(position_14 - _e27.yz, glass);
         float _e34 = glass.shading.x;
         float _e38 = erf_approx(_e30 / (_e34 * 1.4142135));
         float falloff_1 = 0.5 - (0.5 * _e38);
         float _e46 = glass.shadow.w;
-        float _e48 = adaptive_shadow(position_13, t_secondary, s_linear, glass);
+        float _e48 = adaptive_shadow(position_14, t_secondary, s_linear, glass);
         shadow_alpha = ((_e46 * falloff_1) * _e48) * materialize;
     }
     metal::float4 _e53 = glass.shadow;
@@ -584,14 +625,14 @@ fragment fs_glassOutput fs_glass(
     float _e65 = glass.optics.z;
     float depth = metal::saturate(-(_e7) / _e65);
     float rim_side = 1.0 - depth;
-    metal::float2 _e70 = glass_normal(position_13, glass);
+    metal::float2 _e70 = glass_normal(position_14, glass);
     float rim_side_4_ = ((rim_side * rim_side) * rim_side) * rim_side;
     float slope = ((rim_side * rim_side) * rim_side) * metal::pow(metal::max(1.0 - rim_side_4_, 0.0001), -0.75);
     float tilt = metal::atan(slope);
     float deviation = tilt - metal::asin(metal::sin(tilt) / GLASS_IOR);
     float bend = deviation / 0.8410687;
     metal::float4 _e93 = glass.glow;
-    metal::float2 from_touch = position_13 - _e93.xy;
+    metal::float2 from_touch = position_14 - _e93.xy;
     float _e99 = glass.glow.z;
     float moved_reach = metal::max(_e99, 1.0) * 1.5;
     float moved = metal::exp(-(metal::dot(from_touch, from_touch)) / (moved_reach * moved_reach));
@@ -599,99 +640,97 @@ fragment fs_glassOutput fs_glass(
     metal::float4 _e116 = glass.motion;
     metal::float2 displacement = (((_e70 * _e112) + (_e116.xy * moved)) * bend) * materialize;
     float dispersion = glass.surface.x;
-    metal::float3 _e130 = blurred_backdrop(position_13 + (displacement * (1.0 + dispersion)), t_primary, s_linear, glass);
-    metal::float3 _e133 = blurred_backdrop(position_13 + displacement, t_primary, s_linear, glass);
-    metal::float3 _e139 = blurred_backdrop(position_13 + (displacement * (1.0 - dispersion)), t_primary, s_linear, glass);
+    metal::float3 _e130 = blurred_backdrop(position_14 + (displacement * (1.0 + dispersion)), t_primary, s_linear, glass);
+    metal::float3 _e133 = blurred_backdrop(position_14 + displacement, t_primary, s_linear, glass);
+    metal::float3 _e139 = blurred_backdrop(position_14 + (displacement * (1.0 - dispersion)), t_primary, s_linear, glass);
     body = metal::float3(_e130.x, _e133.y, _e139.z);
-    metal::float3 _e146 = backdrop_level(position_13, 2.0, t_secondary, s_linear, glass);
-    metal::float3 _e148 = backdrop_level(position_13, 5.0, t_secondary, s_linear, glass);
-    float busy = metal::smoothstep(0.02, 0.12, metal::length(_e146 - _e148));
+    float _e143 = busyness(position_14, t_secondary, s_linear, glass);
     float blur_adaptivity = glass.glow.w;
     if (blur_adaptivity > 0.0) {
-        metal::float3 _e163 = backdrop_level(position_13 + (displacement * (1.0 + dispersion)), 0.0, t_secondary, s_linear, glass);
-        metal::float3 _e167 = backdrop_level(position_13 + displacement, 0.0, t_secondary, s_linear, glass);
-        metal::float3 _e174 = backdrop_level(position_13 + (displacement * (1.0 - dispersion)), 0.0, t_secondary, s_linear, glass);
-        metal::float3 sharp = metal::float3(_e163.x, _e167.y, _e174.z);
-        metal::float3 _e177 = body;
-        body = metal::mix(sharp, _e177, metal::mix(1.0, busy, blur_adaptivity));
+        metal::float3 _e155 = backdrop_level(position_14 + (displacement * (1.0 + dispersion)), 0.0, t_secondary, s_linear, glass);
+        metal::float3 _e159 = backdrop_level(position_14 + displacement, 0.0, t_secondary, s_linear, glass);
+        metal::float3 _e166 = backdrop_level(position_14 + (displacement * (1.0 - dispersion)), 0.0, t_secondary, s_linear, glass);
+        metal::float3 sharp = metal::float3(_e155.x, _e159.y, _e166.z);
+        metal::float3 _e169 = body;
+        body = metal::mix(sharp, _e169, metal::mix(1.0, _e143, blur_adaptivity));
     }
-    float flat = 1.0 - busy;
+    float flat = 1.0 - _e143;
     if (materialize < 1.0) {
-        metal::float3 _e186 = backdrop_level(position_13, 0.0, t_secondary, s_linear, glass);
-        metal::float3 _e187 = body;
-        body = metal::mix(_e186, _e187, materialize);
+        metal::float3 _e178 = backdrop_level(position_14, 0.0, t_secondary, s_linear, glass);
+        metal::float3 _e179 = body;
+        body = metal::mix(_e178, _e179, materialize);
     }
-    metal::float3 _e189 = body;
-    float backdrop_luma = metal::dot(_e189, LUMA);
-    metal::float3 _e193 = body;
-    float _e197 = glass.optics.y;
-    body = metal::max(metal::mix(metal::float3(backdrop_luma), _e193, metal::mix(1.0, _e197, materialize)), metal::float3(0.0));
-    metal::float4 _e206 = glass.tint;
-    metal::float3 _e208 = srgb_to_linear(_e206.xyz);
-    float tint_luma = metal::max(metal::dot(_e208, LUMA), 0.0001);
-    float _e216 = glass.state.y;
-    float _e220 = glass.shading.w;
-    float tone = metal::mix(tint_luma, backdrop_luma, _e216 * _e220);
-    metal::float3 toned_tint = metal::min(_e208 * (tone / tint_luma), metal::float3(1.0));
-    metal::float3 _e229 = backdrop_level(position_13, BACKDROP_DETAIL_LEVEL, t_secondary, s_linear, glass);
-    float _e233 = glass.tint.w;
-    float _e237 = glass.motion.z;
-    float _e243 = glass.state.w;
-    float _e244 = legible_alpha(_e229, toned_tint, metal::max(_e233, _e237 * flat), _e243);
-    metal::float3 _e245 = body;
-    body = metal::mix(_e245, toned_tint, _e244 * materialize);
-    metal::float4 _e250 = glass.light;
-    float facing = metal::dot(_e70, _e250.xy);
+    metal::float3 _e181 = body;
+    float backdrop_luma = metal::dot(_e181, LUMA);
+    metal::float3 _e185 = body;
+    float _e189 = glass.optics.y;
+    body = metal::max(metal::mix(metal::float3(backdrop_luma), _e185, metal::mix(1.0, _e189, materialize)), metal::float3(0.0));
+    metal::float4 _e198 = glass.tint;
+    metal::float3 _e200 = srgb_to_linear(_e198.xyz);
+    float tint_luma = metal::max(metal::dot(_e200, LUMA), 0.0001);
+    float _e208 = glass.state.y;
+    float _e212 = glass.shading.w;
+    float tone = metal::mix(tint_luma, backdrop_luma, _e208 * _e212);
+    metal::float3 toned_tint = metal::min(_e200 * (tone / tint_luma), metal::float3(1.0));
+    metal::float3 _e221 = backdrop_level(position_14, BACKDROP_DETAIL_LEVEL, t_secondary, s_linear, glass);
+    float _e225 = glass.tint.w;
+    float _e229 = glass.motion.z;
+    float _e235 = glass.state.w;
+    float _e236 = legible_alpha(_e221, toned_tint, metal::max(_e225, _e229 * flat), _e235);
+    metal::float3 _e237 = body;
+    body = metal::mix(_e237, toned_tint, _e236 * materialize);
+    metal::float4 _e242 = glass.light;
+    float facing = metal::dot(_e70, _e242.xy);
     float toward = metal::saturate(facing);
     float away = metal::saturate(-(facing));
-    float _e259 = glass.rim.w;
-    float _e263 = glass.motion.w;
-    float rim_strength = (_e259 * (1.0 + (_e263 * flat))) * materialize;
-    float _e272 = glass.light.w;
-    float shade = (((_e272 * materialize) * rim_side) * rim_side) * metal::pow(away, 1.5);
-    metal::float3 _e279 = body;
-    body = _e279 * (1.0 - shade);
+    float _e251 = glass.rim.w;
+    float _e255 = glass.motion.w;
+    float rim_strength = (_e251 * (1.0 + (_e255 * flat))) * materialize;
+    float _e264 = glass.light.w;
+    float shade = (((_e264 * materialize) * rim_side) * rim_side) * metal::pow(away, 1.5);
+    metal::float3 _e271 = body;
+    body = _e271 * (1.0 - shade);
     float fresnel = metal::pow(1.0 - metal::cos(tilt), 5.0);
-    float _e291 = glass.light.z;
-    highlight = (_e291 * fresnel) * ((toward * toward) + ((0.45 * away) * away));
-    float _e304 = glass.surface.z;
-    float line = metal::saturate(1.0 - (-(_e7) / metal::max(_e304, 0.5)));
-    float _e311 = highlight;
-    highlight = _e311 + (line * (0.35 + (0.65 * metal::saturate(toward + (0.5 * away)))));
-    metal::float3 _e322 = body;
-    metal::float4 _e325 = glass.rim;
-    metal::float3 _e327 = srgb_to_linear(_e325.xyz);
-    float _e328 = highlight;
-    body = _e322 + ((_e327 * _e328) * rim_strength);
-    float _e335 = glass.glow_color.w;
-    if (_e335 > 0.0) {
-        metal::float4 _e340 = glass.glow;
-        metal::float2 offset_1 = position_13 - _e340.xy;
-        float _e346 = glass.glow.z;
-        float spread = metal::max(_e346, 1.0);
+    float _e283 = glass.light.z;
+    highlight = (_e283 * fresnel) * ((toward * toward) + ((0.45 * away) * away));
+    float _e296 = glass.surface.z;
+    float line = metal::saturate(1.0 - (-(_e7) / metal::max(_e296, 0.5)));
+    float _e303 = highlight;
+    highlight = _e303 + (line * (0.35 + (0.65 * metal::saturate(toward + (0.5 * away)))));
+    metal::float3 _e314 = body;
+    metal::float4 _e317 = glass.rim;
+    metal::float3 _e319 = srgb_to_linear(_e317.xyz);
+    float _e320 = highlight;
+    body = _e314 + ((_e319 * _e320) * rim_strength);
+    float _e327 = glass.glow_color.w;
+    if (_e327 > 0.0) {
+        metal::float4 _e332 = glass.glow;
+        metal::float2 offset_1 = position_14 - _e332.xy;
+        float _e338 = glass.glow.z;
+        float spread = metal::max(_e338, 1.0);
         float falloff_2 = metal::exp((-2.5 * metal::dot(offset_1, offset_1)) / (spread * spread));
         float away_from_touch = metal::saturate(metal::dot(_e70, offset_1 / metal::float2(metal::max(metal::length(offset_1), 0.001))));
         float edge = (rim_side * rim_side) * (0.35 + (0.65 * away_from_touch));
-        float _e371 = glass.glow_color.w;
-        float glow = ((_e371 * materialize) * falloff_2) * (0.25 + (1.5 * edge));
-        metal::float3 _e379 = body;
-        metal::float4 _e382 = glass.glow_color;
-        metal::float3 _e384 = srgb_to_linear(_e382.xyz);
-        body = _e379 + (_e384 * glow);
+        float _e363 = glass.glow_color.w;
+        float glow = ((_e363 * materialize) * falloff_2) * (0.25 + (1.5 * edge));
+        metal::float3 _e371 = body;
+        metal::float4 _e374 = glass.glow_color;
+        metal::float3 _e376 = srgb_to_linear(_e374.xyz);
+        body = _e371 + (_e376 * glow);
     }
-    metal::float3 _e387 = body;
-    metal::float3 _e389 = linear_to_srgb(metal::saturate(_e387));
-    float _e390 = dither(position_13);
-    metal::float3 color_1 = metal::saturate(_e389 + metal::float3(_e390 / 510.0));
-    float _e396 = shadow_alpha;
-    float alpha_2 = coverage + (_e396 * (1.0 - coverage));
-    metal::float4 _e406 = finish_color((color_1 * coverage) + (shadow * (1.0 - coverage)), alpha_2, globals);
-    return fs_glassOutput { _e406 };
+    metal::float3 _e379 = body;
+    metal::float3 _e381 = linear_to_srgb(metal::saturate(_e379));
+    float _e382 = dither(position_14);
+    metal::float3 color_1 = metal::saturate(_e381 + metal::float3(_e382 / 510.0));
+    float _e388 = shadow_alpha;
+    float alpha_2 = coverage + (_e388 * (1.0 - coverage));
+    metal::float4 _e398 = finish_color((color_1 * coverage) + (shadow * (1.0 - coverage)), alpha_2, globals);
+    return fs_glassOutput { _e398 };
 }
 
 
 struct vs_meshInput {
-    metal::float4 position_8 [[attribute(0)]];
+    metal::float4 position_9 [[attribute(0)]];
     metal::float4 normal_1 [[attribute(1)]];
     metal::float4 color [[attribute(2)]];
 };
@@ -704,7 +743,7 @@ vertex vs_meshOutput vs_mesh(
   vs_meshInput varyings_7 [[stage_in]]
 , constant MeshParams& mesh [[buffer(11)]]
 ) {
-    const MeshVertex vertex_ = { varyings_7.position_8, varyings_7.normal_1, varyings_7.color };
+    const MeshVertex vertex_ = { varyings_7.position_9, varyings_7.normal_1, varyings_7.color };
     MeshVarying out_2 = {};
     float _e6 = mesh.viewport.z;
     metal::float2 device_ = vertex_.position.xy * _e6;
@@ -727,10 +766,10 @@ struct fs_meshOutput {
 };
 fragment fs_meshOutput fs_mesh(
   fs_meshInput varyings_8 [[stage_in]]
-, metal::float4 position_14 [[position]]
+, metal::float4 position_15 [[position]]
 , constant MeshParams& mesh [[buffer(11)]]
 ) {
-    const MeshVarying input_5 = { position_14, varyings_8.normal_1, varyings_8.color };
+    const MeshVarying input_5 = { position_15, varyings_8.normal_1, varyings_8.color };
     metal::float3 normal = {};
     normal = metal::normalize(input_5.normal);
     float _e5 = normal.z;
@@ -789,17 +828,17 @@ struct fs_mesh_compositeOutput {
     metal::float4 member_10 [[color(0)]];
 };
 fragment fs_mesh_compositeOutput fs_mesh_composite(
-  metal::float4 position_15 [[position]]
+  metal::float4 position_16 [[position]]
 , constant GlobalParams& globals [[buffer(10)]]
 , metal::texture2d<float, metal::access::sample> t_primary [[texture(0)]]
 , metal::sampler s_linear [[sampler(0)]]
 , constant CompositeParams& composite [[buffer(11)]]
 ) {
-    const FullScreenVarying input_6 = { position_15 };
+    const FullScreenVarying input_6 = { position_16 };
     float radius = {};
-    metal::float2 position_16 = input_6.position.xy;
+    metal::float2 position_17 = input_6.position.xy;
     metal::float4 _e5 = composite.bounds;
-    metal::float2 local_6 = position_16 - _e5.xy;
+    metal::float2 local_6 = position_17 - _e5.xy;
     metal::float2 uv_3 = local_6 / static_cast<metal::float2>(metal::uint2(t_primary.get_width(0), t_primary.get_height(0)));
     metal::float4 color_3 = t_primary.sample(s_linear, uv_3, metal::level(0.0));
     metal::float4 _e19 = composite.bounds;
@@ -811,9 +850,9 @@ fragment fs_mesh_compositeOutput fs_mesh_composite(
         radius = (from_center_1.y < 0.0) ? radii_1.y : radii_1.z;
     }
     float _e45 = radius;
-    metal::float2 corner_3 = (metal::abs(from_center_1) - half_size_1) + metal::float2(_e45);
+    metal::float2 corner_4 = (metal::abs(from_center_1) - half_size_1) + metal::float2(_e45);
     float _e58 = radius;
-    float distance_2 = (metal::length(metal::max(corner_3, metal::float2(0.0))) + metal::min(metal::max(corner_3.x, corner_3.y), 0.0)) - _e58;
+    float distance_2 = (metal::length(metal::max(corner_4, metal::float2(0.0))) + metal::min(metal::max(corner_4.x, corner_4.y), 0.0)) - _e58;
     float clip = metal::saturate(0.5 - distance_2);
     metal::float4 _e67 = finish_color(color_3.xyz * clip, color_3.w * clip, globals);
     return fs_mesh_compositeOutput { _e67 };
