@@ -259,6 +259,9 @@ pub struct Style {
     pub align_content: Option<AlignContent>,
     /// How should contained within this item be aligned in the main/inline axis
     pub justify_content: Option<JustifyContent>,
+    /// Which way this element lays out its children, left to right or
+    /// mirrored; `None` takes its parent's direction.
+    pub layout_direction: Option<LayoutDirection>,
     /// How large should the gaps between items in a flex container be?
     #[refineable]
     pub gap: Size<DefiniteLength>,
@@ -803,6 +806,7 @@ impl Default for Style {
             align_self: None,
             align_content: None,
             justify_content: None,
+            layout_direction: None,
             // Flexbox
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
@@ -1172,6 +1176,24 @@ pub enum FlexWrap {
 /// Adding items will cause them to be positioned adjacent to each other along the main axis.
 /// By varying this value throughout your tree, you can create complex axis-aligned layouts.
 ///
+/// Which way an element lays out its children: left to right, or mirrored
+/// for a right-to-left language.
+///
+/// A mirrored element lays out its children as a left-to-right one would,
+/// then reflects each child's place across its own vertical center, as
+/// Android and SwiftUI mirror a layout. A row's first child ends up at the
+/// right, a left padding and a left inset act on the right, and a child
+/// that sets its own direction keeps it for its own children. Text keeps
+/// the direction its characters set.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum LayoutDirection {
+    /// Children placed from the left.
+    #[default]
+    LeftToRight,
+    /// Children placed from the right, the layout mirrored.
+    RightToLeft,
+}
+
 /// Items are always aligned relative to the cross axis, and justified relative to the main axis.
 ///
 /// The default behavior is [`FlexDirection::Row`].

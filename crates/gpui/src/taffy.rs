@@ -1,6 +1,6 @@
 use crate::{
-    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
-    Point, Size, Style, Window, size,
+    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, LayoutDirection, Length,
+    PathHash, Pixels, Point, Size, Style, Window, size,
     util::{
         ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
         round_to_device_pixel,
@@ -144,6 +144,11 @@ pub struct TaffyLayoutEngine {
     absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// The direction each node lays out its children in, its own or the
+    /// one it takes from its parent.
+    directions: FxHashMap<LayoutId, LayoutDirection>,
+    /// The direction of a node whose ancestors set none.
+    pub(crate) direction: LayoutDirection,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -198,6 +203,8 @@ impl TaffyLayoutEngine {
             absolute_outer_origins: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            directions: FxHashMap::default(),
+            direction: LayoutDirection::default(),
         }
     }
 
@@ -210,6 +217,7 @@ impl TaffyLayoutEngine {
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.computed_layouts.clear();
+        self.directions.clear();
     }
 
     /// Clears the layout cache when the window's scale factor changes. Taffy stores styles
@@ -238,6 +246,7 @@ impl TaffyLayoutEngine {
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.computed_layouts.clear();
+        self.directions.clear();
     }
 
     pub fn request_layout(
@@ -487,6 +496,7 @@ impl TaffyLayoutEngine {
             while let Some(id) = stack.pop() {
                 self.absolute_layout_bounds.remove(&id);
                 self.absolute_outer_origins.remove(&id);
+                self.directions.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -646,7 +656,13 @@ impl TaffyLayoutEngine {
         let layout_size = layout.size;
         let parent = self.taffy.parent(id.0);
 
-        let absolute_outer_origin = match parent {
+        let own_direction = self
+            .cache
+            .nodes
+            .get(node_key(id.0))
+            .and_then(|node| node.style.layout_direction);
+
+        let (absolute_outer_origin, inherited) = match parent {
             Some(parent_id) => {
                 let parent_id = LayoutId::from(parent_id);
                 self.layout_bounds(parent_id, scale_factor);
@@ -654,10 +670,28 @@ impl TaffyLayoutEngine {
                     .absolute_outer_origins
                     .get(&parent_id)
                     .expect("parent absolute outer origin should be cached");
-                parent_origin + Point::from(layout_location)
+                let direction = self
+                    .directions
+                    .get(&parent_id)
+                    .copied()
+                    .unwrap_or(self.direction);
+
+                let mut location = Point::from(layout_location);
+                if direction == LayoutDirection::RightToLeft {
+                    let parent_width = self
+                        .taffy
+                        .layout(parent_id.0)
+                        .expect(EXPECT_MESSAGE)
+                        .size
+                        .width;
+                    location.x = parent_width - layout_location.x - layout_size.width;
+                }
+                (parent_origin + location, direction)
             }
-            None => Point::from(layout_location),
+            None => (Point::from(layout_location), self.direction),
         };
+        self.directions
+            .insert(id, own_direction.unwrap_or(inherited));
         self.absolute_outer_origins
             .insert(id, absolute_outer_origin);
 
@@ -812,6 +846,7 @@ layout_style! {
     align_self: Option<crate::AlignSelf>,
     align_content: Option<crate::AlignContent>,
     justify_content: Option<crate::JustifyContent>,
+    layout_direction: Option<crate::LayoutDirection>,
     gap: Size<DefiniteLength>,
     flex_direction: crate::FlexDirection,
     flex_wrap: crate::FlexWrap,
@@ -1155,6 +1190,55 @@ mod tests {
         fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             (self.frames[self.frame.get()])(window)
         }
+    }
+
+    #[crate::test]
+    fn a_right_to_left_window_mirrors_a_row_and_a_child_can_keep_left_to_right(
+        cx: &mut TestAppContext,
+    ) {
+        let cell = |name: &'static str, width: f32| {
+            div()
+                .debug_selector(move || name.into())
+                .w(px(width))
+                .h(px(10.))
+        };
+        let frames: Rc<Vec<Frame>> = Rc::new(vec![Box::new(move |_: &mut Window| {
+            div()
+                .debug_selector(|| "row".into())
+                .flex()
+                .w(px(100.))
+                .h(px(10.))
+                .child(cell("first", 20.))
+                .child(cell("second", 20.))
+                .child(
+                    div()
+                        .debug_selector(|| "kept".into())
+                        .layout_direction(LayoutDirection::LeftToRight)
+                        .flex()
+                        .w(px(40.))
+                        .child(cell("inside", 10.)),
+                )
+                .into_any_element()
+        })]);
+        let frame = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+            frame,
+            frames,
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_layout_direction(LayoutDirection::RightToLeft);
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            let bounds = &window.rendered_frame.debug_bounds;
+            let left = |name: &str| bounds[name].origin.x - bounds["row"].origin.x;
+            assert_eq!(left("first"), px(80.));
+            assert_eq!(left("second"), px(60.));
+            assert_eq!(left("kept"), px(20.));
+            assert_eq!(left("inside"), px(20.));
+        })
+        .expect("window should remain open");
     }
 
     /// Draws each frame in a window that keeps its layout nodes and in one that rebuilds
