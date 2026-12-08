@@ -4594,6 +4594,32 @@ mod tests {
         }
     }
 
+    struct NamedButton;
+
+    impl Render for NamedButton {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("save")
+                .role(accesskit::Role::Button)
+                .aria_label("Save the draft")
+        }
+    }
+
+    #[gpui::test]
+    fn an_activated_test_window_builds_its_accessibility_tree(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| NamedButton);
+
+        let before = cx.update(|window, _| window.debug_a11y_tree_json());
+        assert!(cx.activate_a11y());
+        let after = cx.update(|window, _| window.debug_a11y_tree_json());
+
+        assert!(before.is_none_or(|tree| !tree.contains("Save the draft")));
+        assert!(
+            after.as_ref().is_some_and(|tree| tree.contains("Save the draft")),
+            "{after:?}"
+        );
+    }
+
     #[gpui::test]
     fn group_hover_styles_update_only_on_transitions(cx: &mut TestAppContext) {
         let render_count = Rc::new(Cell::new(0));

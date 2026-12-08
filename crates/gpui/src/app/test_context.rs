@@ -1044,6 +1044,18 @@ impl VisualTestContext {
         self.simulate_window_scale_factor_change(self.window, scale_factor)
     }
 
+    /// Simulates a screen reader connecting to the window and draws a frame,
+    /// so the window's accessibility tree, which
+    /// [`Window::debug_a11y_tree_json`] shows, holds what it draws.
+    ///
+    /// Returns whether the window had set up accessibility to be activated.
+    pub fn activate_a11y(&mut self) -> bool {
+        let activated = self.test_window(self.window).simulate_a11y_activation();
+        self.update(|window, _| window.refresh());
+        self.run_until_parked();
+        activated
+    }
+
     /// Returns the bounds of the element with the given debug selector.
     ///
     /// Returns `None` in builds without `debug_assertions`, which don't record
