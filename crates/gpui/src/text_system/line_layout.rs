@@ -1,4 +1,6 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    Affinity, FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px,
+};
 use collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
 use smallvec::SmallVec;
@@ -63,63 +65,30 @@ pub struct ShapedGlyph {
 }
 
 impl LineLayout {
-    /// The index for the character at the given x coordinate
+    /// The index for the character at the given x coordinate: the start of
+    /// the cluster under it, in text of either direction.
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
         if x >= self.width {
             None
         } else {
-            for run in self.runs.iter().rev() {
-                for glyph in run.glyphs.iter().rev() {
-                    if glyph.position.x <= x {
-                        return Some(glyph.index);
-                    }
-                }
-            }
-            Some(0)
+            Some(self.cluster_index_for_x(x).unwrap_or(0))
         }
     }
 
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
-    /// (e.g. to handle aligning up/down arrow keys)
+    /// (e.g. to handle aligning up/down arrow keys), in text of either direction.
+    ///
+    /// See [`Self::caret_for_x`] for the side of the boundary it sits on.
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
-        let mut prev_index = 0;
-        let mut prev_x = px(0.);
-
-        for run in self.runs.iter() {
-            for glyph in run.glyphs.iter() {
-                if glyph.position.x >= x {
-                    if glyph.position.x - x < x - prev_x {
-                        return glyph.index;
-                    } else {
-                        return prev_index;
-                    }
-                }
-                prev_index = glyph.index;
-                prev_x = glyph.position.x;
-            }
-        }
-
-        if self.len == 1 {
-            if x > self.width / 2. {
-                return 1;
-            } else {
-                return 0;
-            }
-        }
-
-        self.len
+        self.caret_for_x(x).0
     }
 
-    /// The x position of the character at the given index
+    /// The x position of the character at the given index: where a caret
+    /// before it draws, in text of either direction.
+    ///
+    /// See [`Self::caret_x`] for a caret after the character before it.
     pub fn x_for_index(&self, index: usize) -> Pixels {
-        for run in &self.runs {
-            for glyph in &run.glyphs {
-                if glyph.index >= index {
-                    return glyph.position.x;
-                }
-            }
-        }
-        self.width
+        self.caret_x(index, Affinity::Downstream)
     }
 
     /// The corresponding Font at the given index
@@ -142,7 +111,14 @@ impl LineLayout {
     ///   shifted left so the first glyph starts at x=0, and byte indices rebased to 0.
     /// - `font_size`, `ascent`, and `descent` are copied to both halves.
     pub fn split_at(&self, byte_index: usize) -> (LineLayout, LineLayout) {
-        let x_offset = self.x_for_index(byte_index);
+        // The split falls where the first glyph of the suffix starts, which
+        // inside a cluster is not where a caret would draw.
+        let x_offset = self
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .find(|glyph| glyph.index >= byte_index)
+            .map_or(self.width, |glyph| glyph.position.x);
 
         // Partition glyph runs. A single run may contribute glyphs to both halves.
         let mut left_runs = Vec::new();

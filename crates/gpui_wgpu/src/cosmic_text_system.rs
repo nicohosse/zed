@@ -1579,6 +1579,30 @@ mod tests {
         Ok(())
     }
 
+    /// Glyphs of right-to-left text say so, and a caret in them sits on the
+    /// right of the character after it.
+    #[test]
+    fn layout_line_reports_right_to_left_glyphs() -> Result<()> {
+        let text_system = text_system()?;
+        let text = "ab \u{05d0}\u{05d1} c";
+        let layout = layout_text(&text_system, text)?;
+        let alef = text.find('\u{05d0}').unwrap();
+        let after_bet = text.find(" c").unwrap();
+
+        for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
+            let hebrew = (alef..after_bet).contains(&glyph.index);
+            assert_eq!(glyph.is_rtl, hebrew, "{:?}", glyph.index);
+        }
+
+        // Alef is the right one of the two letters, so the caret before it
+        // sits right of the caret after bet.
+        assert!(
+            layout.caret_x(alef, gpui::Affinity::Downstream)
+                > layout.caret_x(after_bet, gpui::Affinity::Upstream)
+        );
+        Ok(())
+    }
+
     /// A font run boundary that does not line up with a paragraph boundary must
     /// still be clipped to the right segments.
     #[test]
