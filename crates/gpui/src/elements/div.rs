@@ -4615,7 +4615,9 @@ mod tests {
 
         assert!(before.is_none_or(|tree| !tree.contains("Save the draft")));
         assert!(
-            after.as_ref().is_some_and(|tree| tree.contains("Save the draft")),
+            after
+                .as_ref()
+                .is_some_and(|tree| tree.contains("Save the draft")),
             "{after:?}"
         );
     }
