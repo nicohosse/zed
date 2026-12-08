@@ -1603,6 +1603,26 @@ mod tests {
         Ok(())
     }
 
+    /// A line that starts in right-to-left text reads from the right, so
+    /// the left-to-right word after it is set at its left.
+    #[test]
+    fn a_line_that_starts_right_to_left_reads_from_the_right() -> Result<()> {
+        let text_system = text_system()?;
+        let text = "\u{05d0}\u{05d1} ab";
+        let layout = layout_text(&text_system, text)?;
+        let x_of = |index: usize| {
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .find(|glyph| glyph.index == index)
+                .map(|glyph| glyph.position.x)
+        };
+        let latin = text.find('a').unwrap();
+        assert!(x_of(latin) < x_of(0), "{layout:?}");
+        Ok(())
+    }
+
     /// A font run boundary that does not line up with a paragraph boundary must
     /// still be clipped to the right segments.
     #[test]
