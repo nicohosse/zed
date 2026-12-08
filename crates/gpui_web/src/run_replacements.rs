@@ -136,7 +136,11 @@ pub(crate) fn apply_replacements(layout: &mut LineLayout, replacements: Vec<Repl
                 replacements.next_if(|replacement| replacement.glyph_range.start == index)
             {
                 consumed_end = replacement.glyph_range.end;
+                let is_rtl = glyph.is_rtl;
                 *glyph = replacement.glyph;
+                // The fallback glyph sets in the direction of the glyph it
+                // replaces.
+                glyph.is_rtl = is_rtl;
                 glyph.position.x += shift;
                 shift += replacement.width_delta;
                 replacement.font_id
@@ -212,6 +216,7 @@ mod tests {
             position: point(px(x), px(2.0)),
             index,
             is_emoji: color,
+            is_rtl: false,
         }
     }
 
@@ -362,6 +367,7 @@ mod tests {
             position: point(px(index as f32 * 10.0), px(2.0)),
             index: index * 2,
             is_emoji: false,
+            is_rtl: false,
         }
     }
 

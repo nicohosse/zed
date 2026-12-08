@@ -1311,6 +1311,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             _ => None,
         };
         let context = unsafe { &mut *(clientdrawingcontext.cast::<RendererContext>().cast_mut()) };
+        let is_rtl = glyphrun.bidiLevel % 2 == 1;
         let Some(font_face) = glyphrun.fontFace.as_ref() else {
             return Ok(());
         };
@@ -1382,6 +1383,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     position: point(px(context.width), px(0.0)),
                     index: context.index_converter.utf8_ix,
                     is_emoji: false,
+                    is_rtl,
                 });
                 context.width += metrics.width;
             }
@@ -1444,6 +1446,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                         ),
                         index: context.index_converter.utf8_ix,
                         is_emoji,
+                        is_rtl,
                     });
                     context.width += glyph_advances[this_glyph_idx];
                 }

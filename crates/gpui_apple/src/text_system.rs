@@ -600,6 +600,7 @@ impl AppleTextSystemState {
                     .unwrap()
             };
             let font_id = self.id_for_native_font(font);
+            let is_rtl = run_is_right_to_left(&run);
 
             let glyphs = match runs.last_mut() {
                 Some(run) if run.font_id == font_id => &mut run.glyphs,
@@ -628,6 +629,7 @@ impl AppleTextSystemState {
                     position: point(position.x as f32, position.y as f32).map(px),
                     index: ix_converter.utf8_ix,
                     is_emoji: self.is_emoji(font_id),
+                    is_rtl,
                 });
             }
         }
@@ -1062,4 +1064,18 @@ mod tests {
         assert_eq!(layout.len, 0);
         assert!(layout.runs.is_empty());
     }
+}
+
+/// Whether Core Text set `run` right to left.
+fn run_is_right_to_left(run: &core_text::run::CTRun) -> bool {
+    /// `kCTRunStatusRightToLeft` of `CTRunStatus`.
+    const RIGHT_TO_LEFT: u32 = 1 << 0;
+
+    unsafe extern "C" {
+        fn CTRunGetStatus(run: core_text::run::CTRunRef) -> u32;
+    }
+
+    // SAFETY: `run` is a live Core Text run, and `CTRunGetStatus` only
+    // reads it.
+    unsafe { CTRunGetStatus(run.as_concrete_TypeRef()) & RIGHT_TO_LEFT != 0 }
 }

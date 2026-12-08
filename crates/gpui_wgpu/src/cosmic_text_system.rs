@@ -821,6 +821,7 @@ impl CosmicTextSystemState {
                 ),
                 index: glyph.start,
                 is_emoji,
+                is_rtl: glyph.level.is_rtl(),
             };
 
             if let Some(last_run) = runs
