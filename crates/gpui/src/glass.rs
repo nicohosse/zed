@@ -918,7 +918,9 @@ mod tests {
 
     #[test]
     fn uniforms_have_no_padding() {
-        assert_eq!(std::mem::size_of::<GlassUniforms>(), (15 * 4 + 32) * 4);
+        // Sixteen four-float vectors and the shapes, each eight floats.
+        let floats = 16 * 4 + MAX_GLASS_SHAPES * 8;
+        assert_eq!(std::mem::size_of::<GlassUniforms>(), floats * 4);
         assert_eq!(std::mem::size_of::<BlurUniforms>(), 32);
     }
 
