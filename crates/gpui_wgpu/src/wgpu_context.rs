@@ -484,8 +484,17 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        // macOS has neither a Vulkan loader nor a GL adapter in wgpu unless
+        // MoltenVK is installed, so Metal is the backend a headless renderer
+        // finds there.
+        let backends = if cfg!(target_os = "macos") {
+            wgpu::Backends::VULKAN | wgpu::Backends::GL | wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN | wgpu::Backends::GL
+        };
+
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
