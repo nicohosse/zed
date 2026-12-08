@@ -489,6 +489,7 @@ impl DirectWriteState {
                 ..Default::default()
             });
         }
+        let right_to_left = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
         unsafe {
             self.layout_line_scratch.clear();
             self.layout_line_scratch.extend(text.encode_utf16());
@@ -516,10 +517,20 @@ impl DirectWriteState {
                     format.SetFontFallback(fallbacks)?;
                 }
 
+                // A paragraph reads in the direction of its first strong
+                // character, as the other platforms' shapers set it.
+                if right_to_left {
+                    format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                }
+
+                // An infinite width would put a right-to-left paragraph's
+                // right edge at infinity, so it gets an edge at zero.
+                let max_width = if right_to_left { 0.0 } else { f32::INFINITY };
                 let layout = components.factory.CreateTextLayout(
                     text_wide,
                     &format,
-                    f32::INFINITY,
+                    max_width,
                     f32::INFINITY,
                 )?;
                 let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
@@ -597,6 +608,21 @@ impl DirectWriteState {
                 };
                 left(one).total_cmp(&left(other))
             });
+
+            // DirectWrite sets a right-to-left paragraph leftward from its
+            // layout's right edge, so the line moves to start at zero.
+            let mut width = width;
+            if right_to_left {
+                let left = runs
+                    .iter()
+                    .flat_map(|run| &run.glyphs)
+                    .map(|glyph| glyph.position.x)
+                    .fold(width, Pixels::min);
+                for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+                    glyph.position.x -= left;
+                }
+                width -= left;
+            }
 
             Ok(LineLayout {
                 font_size,
@@ -1843,7 +1869,9 @@ mod tests {
     use gpui::{Font, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px};
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_FONT_STRETCH_NORMAL, DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_METRICS,
+        DWRITE_FONT_STRETCH_NORMAL, DWRITE_HIT_TEST_METRICS,
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+        DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
     };
 
     #[test]
@@ -2010,6 +2038,8 @@ mod tests {
             "ab אבג c",
             "سلام عليكم",
             "x שלום 12 y",
+            "שלום abc",
+            "אב 12 cd ef",
         ] {
             let runs = [TextRun {
                 len: text.len(),
@@ -2025,14 +2055,26 @@ mod tests {
                 );
             }
             let utf16: Vec<u16> = text.encode_utf16().collect();
+            let right_to_left =
+                unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
             let layout = unsafe {
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                format.SetReadingDirection(if right_to_left {
+                    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+                } else {
+                    DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+                })?;
                 platform_text_system.components.factory.CreateTextLayout(
                     &utf16,
                     &format,
-                    f32::INFINITY,
+                    if right_to_left { 0.0 } else { f32::INFINITY },
                     f32::INFINITY,
                 )?
             };
+            // Where the reference layout's text starts, which a
+            // right-to-left paragraph sets leftward from its right edge.
+            let mut reference = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&mut reference)? };
             let mut utf16_index = 0u32;
             for (index, character) in text.char_indices() {
                 let (mut x, mut y) = (0.0, 0.0);
@@ -2040,6 +2082,7 @@ mod tests {
                 unsafe {
                     layout.HitTestTextPosition(utf16_index, false, &mut x, &mut y, &mut metrics)?;
                 }
+                let x = x - reference.left;
                 let caret = shaped.caret_x(index, gpui::Affinity::Downstream);
                 assert!(
                     (caret - px(x)).abs() < px(0.01),
